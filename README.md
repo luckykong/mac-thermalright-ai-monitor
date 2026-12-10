@@ -165,7 +165,7 @@
 
 这个做法是在界面还带有 Bongo Cat 与皮卡丘两个第三方装饰素材时定下的，它们的
 美术版权不属于本项目。1.4.7 及更早的版本仍然包含这些素材，请不要重新分发那些
-版本的构建产物。之后的版本已把两个桌宠连同素材一起移除，源码和由它构建出的 App
+版本的构建产物。1.5.0 起两个桌宠连同素材已一起移除，源码和由它构建出的 App
 里不再有第三方美术素材。
 
 ## 硬件
@@ -246,7 +246,7 @@ dist/v<版本>/app-icon.png
 ```
 
 `<版本>` 取自 `Sources/MacTR/Resources/Info.plist` 的 `CFBundleShortVersionString`
-(例如 `1.4.7`)。`dist/` 下前三项是分发产物,后两项是打包过程中生成的图标副本。
+(例如 `1.5.0`)。`dist/` 下前三项是分发产物,后两项是打包过程中生成的图标副本。
 
 ### 4. 验证产物
 
@@ -405,7 +405,7 @@ OAuth token,用于换取你自己的用量百分比。“查看最新版本”�
 
 > 1.4.7 及更早的版本里有 Bongo Cat([kuroni/bongocat-osu](https://github.com/kuroni/bongocat-osu))和
 > 皮卡丘([PokeAPI/sprites](https://github.com/PokeAPI/sprites),宝可梦版权归 © 任天堂 / Creatures / GAME FREAK 所有)
-> 两个装饰性桌宠,之后的版本已移除。
+> 两个装饰性桌宠,1.5.0 起已移除。
 
 ## 许可证
 

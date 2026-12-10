@@ -9,7 +9,3 @@ GNU Lesser General Public License, version 2.1 or later.
 
 The complete libusb license text is bundled inside `MacTR.app` at
 `Contents/Resources/Licenses/libusb-COPYING`.
-
-The Bongo Cat and Pikachu dashboard artwork remains the property of its
-respective creators and rights holders. See the Credits section of the README
-for source links and attribution.

@@ -6,6 +6,17 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+/// Which made-up state of affairs the showcase data is in.
+enum DemoScene: String, Sendable {
+    /// Claude at work, Codex waiting for an answer: the documentation's.
+    case busy
+    /// Both agents idle for hours — the clock layout.
+    case idle
+    /// Everything that can go red, gone red: a hot chip, memory under
+    /// pressure, a full disk, quotas about to run out, a long-running tool.
+    case alarm
+}
+
 extension MonitorRenderer {
 
     func documentationAgents(language: AppLanguage) -> AgentsSnapshot {
@@ -33,7 +44,8 @@ extension MonitorRenderer {
                                 resetsAt: Date().addingTimeInterval(4 * 86400)),
                 ],
                 needsAttention: false,
-                isWorking: false),
+                isWorking: false,
+                isWaiting: true),
             codex: AgentUsage(
                 available: true,
                 todayInputTokens: 12_600_000,
@@ -68,9 +80,12 @@ extension MonitorRenderer {
     /// alive on the LCD; everything else is fixed so documentation stays reproducible.
     func demoData(
         coreCount requestedCoreCount: Int = 10,
-        language: AppLanguage
+        language: AppLanguage,
+        now: Date = Date(),
+        scene: DemoScene = .busy
     ) -> DashboardData {
-        let tt = Date().timeIntervalSince1970
+        let tt = now.timeIntervalSince1970
+        let alarm = scene == .alarm
         let coreCount = max(requestedCoreCount, 1)
         let cores: [Double] = (0..<coreCount).map { i in
             let wave: Double = sin(tt * 1.3 + Double(i) * 0.9)
@@ -85,7 +100,8 @@ extension MonitorRenderer {
             total: 32 * gb, active: 9 * gb, wired: 3 * gb,
             compressed: 2 * gb, available: 18 * gb,
             swapUsed: 512 * 1024 * 1024, swapTotal: 4 * gb,
-            swapInPerSec: 0, swapOutPerSec: 0, swapAvailable: true, pressure: 1)
+            swapInPerSec: 0, swapOutPerSec: 0, swapAvailable: true,
+            pressure: alarm ? 4 : 1)
         let gpu = GPUSnapshot(
             available: true, name: "Apple M4 Pro", cores: 20,
             deviceUtil: 63, rendererUtil: 58, tilerUtil: 41,
@@ -108,8 +124,18 @@ extension MonitorRenderer {
             fans: [
                 FanReading(name: "System", currentRPM: 2_180, minRPM: 1_200, maxRPM: 5_800),
             ])
-        let temp = TemperatureSnapshot(cpuTemp: 52, gpuTemp: 45, thermalState: 0)
-        let sys = SystemSnapshot(uptimeSeconds: 27 * 3600 + 3 * 60, processCount: 612)
+        let temp = TemperatureSnapshot(
+            cpuTemp: alarm ? 104 : 52, gpuTemp: 45,
+            thermalState: alarm ? ProcessInfo.ThermalState.serious.rawValue : 0)
+        let sys = SystemSnapshot(
+            uptimeSeconds: 27 * 3600 + 3 * 60, processCount: 612,
+            diskTotalBytes: 994_662_584_320,
+            diskFreeBytes: alarm ? 38_400_000_000 : 412_300_000_000,
+            topProcess: alarm
+                ? TopProcess(name: "ffmpeg", cpuPercent: 1_182, watts: 46.3)
+                : scene == .idle
+                    ? TopProcess(name: "Finder", cpuPercent: 4, watts: 0.1)
+                    : TopProcess(name: "swift-frontend", cpuPercent: 386, watts: 14.2))
         let claudeActivity = language == .simplifiedChinese
             ? """
               已完成 AI Agents 面板的三项优化，改动集中在两个文件：
@@ -148,41 +174,48 @@ extension MonitorRenderer {
               | `web-client` | `9b0e17aa` | 32 |
               | `job-worker` | `ac02bea6` | 88 |
               """
+        let idle = scene == .idle
         let agents = AgentsSnapshot(
             claude: AgentUsage(available: true,
                                todayInputTokens: 48_300_000, todayOutputTokens: 512_000,
-                               secondsSinceActive: 3, project: "MacTR",
+                               // In the alarm scene a build has been running
+                               // for twelve minutes, with two more sessions
+                               // open, one of them waiting.
+                               secondsSinceActive: idle ? 3 * 3600 + 400 : (alarm ? 12 * 60 + 8 : 3),
+                               project: "MacTR",
                                activity: claudeActivity,
                                quotaWindows: [
                                    QuotaWindow(
-                                       label: "5h", usedPercent: 41,
-                                       resetsAt: Date().addingTimeInterval(2 * 3600)),
+                                       label: "5h", usedPercent: alarm ? 94 : 41,
+                                       resetsAt: now.addingTimeInterval(2 * 3600)),
                                    QuotaWindow(
                                        label: "7d", usedPercent: 18,
-                                       resetsAt: Date().addingTimeInterval(5 * 86400)),
+                                       resetsAt: now.addingTimeInterval(5 * 86400)),
                                ],
-                               isWorking: true,
-                               stepCurrent: 3, stepTotal: 4,
+                               isWorking: !idle,
+                               stepCurrent: idle ? nil : 3, stepTotal: idle ? nil : 4,
                                stepText: language == .simplifiedChinese
                                    ? "渲染 Claude 消息表格"
-                                   : "Render the Claude message table"),
+                                   : "Render the Claude message table",
+                               otherSessions: idle ? 0 : (alarm ? 2 : 1),
+                               otherSessionsWaiting: alarm ? 1 : 0),
             codex: AgentUsage(available: true,
                               todayInputTokens: 60_100_000, todayOutputTokens: 375_000,
-                              secondsSinceActive: 6, project: "web-service",
+                              secondsSinceActive: idle ? 5 * 3600 + 90 : (alarm ? 47 * 60 : 140),
+                              project: "web-service",
                               activity: codexActivity,
                               quotaWindows: [
                                   QuotaWindow(
                                       label: "5h", usedPercent: 29,
-                                      resetsAt: Date().addingTimeInterval(3600 * 3)),
+                                      resetsAt: now.addingTimeInterval(3600 * 3)),
                                   QuotaWindow(
-                                      label: "7d", usedPercent: 57,
-                                      resetsAt: Date().addingTimeInterval(3600 * 24 * 6)),
+                                      label: "7d", usedPercent: alarm ? 96 : 57,
+                                      resetsAt: now.addingTimeInterval(3600 * 24 * 6)),
                               ],
-                              isWorking: true,
-                              stepCurrent: 4, stepTotal: 6,
-                              stepText: language == .simplifiedChinese
-                                  ? "部署到预发环境并跑冒烟测试"
-                                  : "Deploy to staging and run smoke tests"))
+                              // Finished and waiting for an answer, beside
+                              // a Claude that is still at work: the two
+                              // states the panel is there to tell apart.
+                              isWaiting: scene == .busy))
         let script = CustomScriptSnapshot(
             state: .succeeded,
             title: language == .simplifiedChinese ? "天气" : "WEATHER",
@@ -190,7 +223,7 @@ extension MonitorRenderer {
                 ? "广州 · 02:20\n未来两小时无降水\n当前 0  峰值 0\n2h累计 0 mm\n雨势············"
                 : "GUANGZHOU · 02:20\nNO RAIN FOR 2 HOURS\nNOW 0  PEAK 0\n2H TOTAL 0 mm\nRAIN ············",
             message: nil,
-            lastRunAt: Date().addingTimeInterval(-30),
+            lastRunAt: now.addingTimeInterval(-30),
             exitCode: 0)
         return DashboardData(
             cpu: cpu, mem: mem, gpu: gpu, network: network, fans: fans,

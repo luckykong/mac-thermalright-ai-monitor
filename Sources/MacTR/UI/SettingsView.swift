@@ -330,6 +330,27 @@ private struct DisplaySettingsTab: View, LocalizedSettingsContent {
                     .foregroundStyle(.secondary)
             }
 
+            Section(t(.dashboardContent)) {
+                Toggle(t(.ambientWhenIdle), isOn: $preferences.ambientWhenIdle)
+                    .onChange(of: preferences.ambientWhenIdle) {
+                        state.applySettings()
+                    }
+                Text(t(.ambientWhenIdleHint))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle(t(.showSeconds), isOn: $preferences.showSeconds)
+                    .onChange(of: preferences.showSeconds) {
+                        state.applySettings()
+                    }
+                Text(t(.showSecondsHint))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle(t(.showProcessCount), isOn: $preferences.showProcessCount)
+                    .onChange(of: preferences.showProcessCount) {
+                        state.applySettings()
+                    }
+            }
+
             Section(t(.agentTokenUsage)) {
                 Toggle(t(.countCachedTokens), isOn: $preferences.countCachedTokens)
                     .onChange(of: preferences.countCachedTokens) {

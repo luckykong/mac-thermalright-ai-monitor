@@ -14,6 +14,10 @@ macOS, no Windows required.
 
 ![Dashboard](img/dashboard.gif)
 
+The clock layout, once both agents have been idle for half an hour:
+
+![Clock layout](img/dashboard-clock.png)
+
 <sub>Both images come from the current renderer using its deterministic showcase
 dataset, with no local metrics, session content, or script output. The physical LCD
 and Preview window use the same 1920×480 rendering path.</sub>
@@ -28,8 +32,13 @@ and Preview window use the same 1920×480 rendering path.</sub>
 Reads your **local** Claude Code and Codex session logs (read-only) and shows,
 for each agent, side by side:
 
-- **Current project** and the **last thing it said** — Markdown tables in the message are
-  rendered as real aligned tables, not raw `| … |` text.
+- **Current project** and the **last thing it said** — its opening sentence is set as a
+  headline (24 px semibold, two lines at most) and the rest as body text. Markdown tables
+  in the message are rendered as real aligned tables, not raw `| … |` text.
+- **Several sessions at once** — there is one card per agent, and it shows the session
+  that most needs looking at: one waiting for you if there is one, otherwise one that is
+  working, otherwise the most recent. The others are counted beside the agent's name
+  (`+2 working` / `+1 waiting`). Subagent sessions Codex starts itself are not counted.
 - **Plan / step progress** — a localized `步骤 4/6` / `Step 4/6` badge plus a segmented progress bar, parsed from
   Codex `update_plan` and Claude `TodoWrite`. Stale plans from a finished turn disappear.
 - **Today's token usage** — total + In/Out, using compact `万 / 亿` in Chinese and
@@ -38,29 +47,94 @@ for each agent, side by side:
 - **Remaining quota** — % left + reset countdown, with the 5-hour and 7-day windows shown
   side by side (Codex Pro / Pro Lite accounts have no 5-hour cap and show the 7-day window
   alone). Codex comes straight from `rate_limits` in its session logs; Claude's
-  comes from the one network request described below.
-- **Live status** — the column **breathes** while an agent is working and **flashes** for
-  ~10 s when it finishes a turn or needs your input.
+  comes from the one network request described below. With 10% or less left, the
+  window is set white on a red plate; if the agent is neither working nor waiting at
+  the time, the card's edge turns red as well.
+- **Live status** — written at the top right of each card and shown by its edge:
+  `WORKING` (green, the edge breathing slowly), `YOUR TURN` (an amber plate and an amber
+  edge; the whole card flashes for the first 10 s, then holds steady for up to
+  15 minutes), or `idle · 3h ago` (a plain card with its text one grey dimmer). State
+  uses green and amber only, never the agent's own brand colour.
+- **Long-running commands** — a transcript is silent while a build or a test run is
+  going. As long as its last entry is a tool call whose result has not come back, the
+  card stays `WORKING` for up to 30 minutes, and after 90 seconds of silence reads
+  `WORKING · 3 MIN`; between steps, while the model is thinking, it holds for up to 5
+  minutes. A turn stopped with Esc (Claude's `[Request interrupted by user]`, Codex's
+  `turn_aborted`) is idle at once. Note that a tool waiting for you to approve a
+  permission looks the same in the transcript, and reads `WORKING · N MIN` too.
 
 ### 🖥️ System panels
 
-The left side now uses a non-equal grid: CPU / GPU / Memory above Network / Custom
-Card / Clock + Fan. Time is more prominent, while the Claude and Codex columns are
-narrower without removing project, message, step, token, or quota details.
+The left side is an even 3 × 2 grid: CPU / GPU / Memory above Network / Custom Card /
+Clock. Claude and Codex each have a large card of their own on the right.
 
-- **CPU** — usage arc gauge, compact per-core P/E bars, temperature (via
-  IOHIDEventSystemClient, no sudo), and 1-minute load.
-- **GPU** — device, renderer and tiler utilization, temperature and allocated memory.
-- **Memory** — pressure-colored usage gauge plus Active/Wired/Compressed/Available details.
-- **Network** — live DOWN and UP rates share one row; both rates are also called out
-  inside the mirrored 30-second trend graph. Current values and individual history
-  bars keep their direction color through 5 MB/s, turn orange above 5 MB/s, and red
-  above 10 MB/s.
-- **Fans** — built-in fan RPM is integrated into the clock/Bongo Cat card. A compact
-  rotor sits inline with its RPM and accelerates with the fan while leaving clear
-  space above the cat. A one-fan Mac shows one reading; multi-fan Macs use `×N`;
-  `FANLESS` and `N/A` remain distinct.
-- **Clock** — large time, plus date, seconds, uptime, and process count.
+**Once both agents have been idle for 30 minutes the panel switches to its clock
+layout**: the clock and the custom card move onto the two large cards on the right (a
+168 px clock; the custom card's type scaled by 1.6), and Claude and Codex fold into two
+small cards in the grid that keep when each last ran, on what, its last words, today's
+tokens and its quota. The moment either agent is working or waiting for you, the next
+collection switches back. The eight card outlines are the same in both layouts; only
+their contents trade places. Turn it off under Settings → Display → Dashboard.
+
+The whole layout is meant to be read at a glance from half a metre away. The panel is
+9.16 inches at 216 PPI — one pixel is 0.118 mm — so nothing is set smaller than 16 px
+(about 1.9 mm); messages are 20 px, key readings 28–40 px and the clock 82 px.
+
+**Colour is used for state and nothing else.** Data is drawn in one blue, with a deeper
+blue for a second series (upload, efficiency cores). Amber and red are kept for what
+wants your attention: load from 80% / 95%, temperature above 90 °C / 100 °C, memory
+under pressure / critical, a quota or a disk with 25% / 10% left. A quiet panel has no
+amber or red on it, so when one appears it is worth a look.
+
+**A few conditions turn a whole card's edge red**, so that you know which card to look
+at from across the room: macOS reporting thermal pressure (a thermal state of serious
+or critical, which is the system holding the machine back to cool it), memory pressure
+at critical, a disk with 10% or less free, an agent quota with 10% or less left.
+Neither load nor a temperature in degrees is one of them — an M4 Pro with every core
+busy sits at 100–105 °C and macOS calls that nominal; the figure is red then, and the
+card's edge is not.
+
+- **CPU** — a usage ring with the percentage inside it, the temperature in large
+  figures, the 1-minute load, and a bar per core along the bottom (performance cores
+  light blue, efficiency cores deep blue); how long the Mac has been up is the card's
+  caption. Temperature comes from IOHIDEventSystemClient, no sudo.
+- **GPU** — a utilization ring, temperature, allocated memory, renderer and tiler bars
+  along the bottom, and the chip's name in the title row.
+- **Memory** — a usage ring coloured by memory pressure, gigabytes used, swap, and a
+  stacked bar of active / wired / compressed.
+- **Network** — the live ↓ and ↑ rates of all physical interfaces, a line of large
+  figures each, the 30-second window's peak in the title row, and a mirrored trend
+  chart below. The chart has a fixed logarithmic scale (10 KB/s is a fifth of the
+  height, 1 MB/s three fifths, 10 MB/s four fifths, 100 MB/s all of it), so a bar's
+  height is the magnitude. It is no longer scaled to the window's own maximum and no
+  longer changes colour with the rate.
+- **Clock** — the largest type on the panel: hours and minutes, with the date under
+  them. No seconds by default — nobody reads the time to the second off a status
+  panel, and the text layer is redrawn once a minute because of it. Turn them on under
+  Settings → Display → Dashboard and they follow the minutes in smaller grey type;
+  only the small rectangle holding those two digits is repainted. The panel is then
+  sent a frame at least once a second, so Eco's idle refresh goes from one frame every
+  two seconds to one a second.
+- **Fan** — the row under the date: the rotor stays at the left, turns faster with
+  the fan and stops when the fan does. A one-fan Mac shows one reading; multi-fan Macs
+  use `×N`; `FANLESS` and `N/A` remain distinct.
+- **Disk** — the row under the fan: free space on the volume your home
+  folder is on (the figure Finder calls "available") over a bar of how much is used,
+  read once a minute. Like a quota it is blue until it is running out: amber at 25%
+  left, red at 10%.
+- **Busiest process** — the bottom row of the clock card: the name of the process that
+  used the most CPU over the last few seconds, in brackets its share of one core
+  (counted as Activity Monitor counts it: eight cores flat out is 800%), and at the end
+  of the row the CPU power the kernel puts down to it, in watts. Below 20% the name is
+  grey, so that it stands out when the machine really is busy. Two limits. Only
+  processes of **your own account** are counted: `WindowServer`, `kernel_task` and the
+  system's daemons cannot be read, because an unprivileged program may only read its
+  own account's processes — `ps` and `top` see the rest by being installed setuid root,
+  and running `ps` every few seconds would cost about ten times what this does. And an
+  Intel Mac's kernel keeps no per-process energy count, so no power is shown there.
+- **Process count** — off by default; the same settings section puts it at the right of
+  the fan's row (`PROCS 612`), and a fan reading too long to leave it room gives up its
+  `RPM`.
 
 ### 🧩 Custom script card
 
@@ -72,16 +146,15 @@ narrower without removing project, message, step, token, or quota details.
   output visible alongside the error state.
 - Text sizing offers Auto / Small / Medium / Large. Auto picks the largest font
   that fully fits and vertically centers short output, gives six-digit codes a
-  large centered treatment, and scales or safely truncates long text.
-
-### 🐱⚡ Desk pets that react to activity
-- A **Bongo Cat** taps its keyboard while your agents work (and dozes when idle).
-- A **Pikachu** whose electricity crackles harder as CPU load rises, and who hops and
-  turns while an agent is running.
+  large centered treatment, and scales or safely truncates long text. If a size one
+  or two steps smaller keeps every line whole instead of breaking one mid-word, it
+  takes that.
+- The title row shows how long ago the script last succeeded (`just now` / `5m ago`),
+  or a red `ERROR` when it did not.
 
 ### ⚙️ Under the hood
-- **Three performance modes** — Balanced is the always-on default; Eco reduces work
-  further, while Smooth trades CPU for more fluid animation. Metric cadence follows the mode.
+- **Three performance modes** — Eco is the always-on default; Balanced animates more
+  continuously and Smooth reaches the panel's film-rate ceiling. Metric cadence follows the mode.
 - **Low-resource rendering** — reuses the 1920×480 raster and preview frame, applies
   brightness through an optimized C lookup table, and throttles status updates and
   local agent-log scans instead of accumulating per-frame work.
@@ -97,15 +170,56 @@ narrower without removing project, message, step, token, or quota details.
 Performance modes trade animation smoothness and metric freshness for resource use.
 The USB output remains 1920×480 in every mode.
 
-| Mode | Active-agent animation | Idle refresh | Best for |
-|---|---:|---:|---|
-| Eco | up to 2 fps | as slow as 2 s/frame | lowest always-on cost |
-| Balanced (default) | up to 4 fps | as slow as 1 s/frame | long-running use |
-| Smooth | up to 10 fps | as slow as 0.5 s/frame | smoother pets and rotor |
+| Mode | Active animation (agent working / just finished) | Fan only | Idle refresh | Best for |
+|---|---:|---:|---:|---|
+| Eco (default) | 2 fps | 1 fps | 2 s/frame | always-on use, lowest cost |
+| Balanced | 12 fps | 6 fps | 1 s/frame | more continuous animation |
+| Smooth | 24 fps | 24 fps | 0.5 s/frame | film rate, fan and small animations included |
 
-With the LCD connected on the development Mac, Balanced settled around 47–54 MB
-physical memory, 10 threads, and roughly 8% CPU while an agent was active. Hardware,
-log size, and telemetry availability affect the result.
+The panel refreshes at 48 Hz, and its firmware takes a new frame only on every
+other refresh — 24 fps, the film cadence, is the hardware's ceiling. Animation
+rates are therefore whole divisions of 48 (24 / 12 / 6 / 2 / 1), so every frame is
+held for the same number of refreshes; 30 fps cannot be delivered to this panel, and
+would alternate two- and one-refresh holds if it could. When nothing on screen is
+moving the loop falls back to following the clock's seconds, and Eco's 2 fps and
+1 fps are aligned to the clock as well.
+
+At 24 fps the panel sets the pace. A frame takes 25–30 ms just to transfer (about
+9 MB/s), most of the 41.7 ms two refreshes last, so the next frame is drawn and
+encoded while the previous one is still on the wire and leaves the moment the panel
+acknowledges it; frames at that cadence are encoded at JPEG quality 0.8 (0.9
+otherwise) to leave the transfer some slack. Measured on an M4 Pro with a 1920×480
+panel, Smooth held all 241 frames of every ten seconds for exactly two refreshes;
+Balanced's 12 fps leaves on a strict timer, 83.3 ± 0.1 ms apart.
+
+Each frame repaints only what moves. The background and card plates are cached
+once, text and charts are drawn once a minute (or when data changes), the fan rotor
+(and the seconds, when shown) erase and redraw only their own small rectangles, and a
+working agent's card repaints only the edge that breathes; a frame in which nothing
+moved repaints no pixels at all. Brightness and the 180° rotation
+touch only those rectangles too, and the JPEG is encoded straight from the processed
+buffer. On an M4 Pro the host-side cost of a frame fell from about 12.8 ms to under
+3 ms.
+
+Steady state on the same M4 Pro driving the panel while an agent worked (45 seconds,
+starting 8 seconds after launch):
+
+| Version / mode | Animation | Power | CPU (of one core) |
+|---|---:|---:|---:|
+| 1.4.7 Eco | 2 fps | 0.06–0.07 W | about 9% |
+| Eco | 2 fps | 0.017–0.023 W | about 5% |
+| Balanced | 12 fps | 0.04–0.08 W | about 18% |
+| Smooth | 24 fps | 0.13–0.18 W | 27–39% |
+
+At the same frame rate Eco uses about half the CPU 1.4.7 did and a quarter to a third
+of the power. The first seconds after launch cost 7–12 J more (scanning agent logs; it
+grows with the day's logs). Physical memory is around 45 MB. Each mode was measured
+two to four times and the ranges are those runs: what the same work costs depends on
+the clock speed the rest of the machine's load has the cores at. One build, executing
+almost the same number of instructions, read 0.013 W on a quiet afternoon and
+0.026–0.029 W that evening with the machine busy. So two versions have to be compared
+by alternating them at the same moment, not by subtracting readings taken at
+different times. Hardware, log size, and telemetry availability affect the result too.
 
 ### 🕘 Menu bar, login launch, and daily scheduling
 
@@ -118,6 +232,11 @@ log size, and telemetry availability affect the result.
 - The close action can instead quit MacTR. A terminated app cannot start itself at the
   resume time; reopen it manually or use Launch at Login.
 - Brightness, rotation, refresh interval, preview behavior, and schedule settings persist.
+- Brightness is a tone curve, not a multiplier: the cards' background gets a third of
+  the lift, the middle of the range follows a gamma curve, and greys near white keep
+  their separation. Turning it up leaves the background dark, so the contrast between
+  text and card — and between primary and secondary text — is not flattened (the old
+  multiply-and-clip took body text from 5.2:1 to 3.4:1 at level 6).
 
 <table>
   <tr>
@@ -135,10 +254,11 @@ This repository **does not provide prebuilt apps, DMGs, or ZIPs anymore**. GitHu
 Releases retain version history and GitHub-generated source archives only; those
 `Source code` archives are not executable applications.
 
-The current UI contains decorative third-party Bongo Cat and Pikachu artwork whose
-copyright is not owned by this project. The source remains available for study and
-personal builds, but do not redistribute a build containing those assets. Replace or
-remove them and review the relevant rights before any public distribution.
+That was decided while the UI still carried two decorative third-party mascots, a Bongo
+Cat and a Pikachu, whose artwork this project does not own. Versions up to and
+including 1.4.7 still contain that artwork: do not redistribute builds of those
+versions. Later versions have removed both mascots and their assets, and neither the
+source nor an app built from it contains third-party artwork any longer.
 
 ## Hardware
 
@@ -284,9 +404,14 @@ directly.
 .build/release/MacTR --demo          # drive the LCD with the built-in showcase dataset
 .build/release/MacTR --snapshot x.png --cores 10   # render one demo frame to a PNG
 .build/release/MacTR --snapshot x.png --cores 10 --language en  # render the English dashboard
+.build/release/MacTR --snapshot x.png --cores 10 --scene idle   # the demo data's three scenes: busy (default) / idle (clock layout) / alarm (every alarm)
+.build/release/MacTR --snapshot x.png --cores 10 --seconds --processes   # seconds and the process count on; --no-ambient turns the clock layout off
 .build/release/MacTR --snapshot x.png --redact-agents   # real metrics + redacted session text
-.build/release/MacTR --gif x.gif --frames 48 --fps 12 --scale 2   # animated demo GIF
+.build/release/MacTR --snapshot x.png --use-preferences --warmup 35   # Render with the installed app's settings (language, custom card), warmed up until the network history is full
+.build/release/MacTR --snapshot x.png --cores 10 --brightness 6   # the picture as sent to the panel at brightness 6 (it differs a good deal from the design)
+.build/release/MacTR --gif x.gif --frames 60 --fps 12 --scale 2   # animated demo GIF (60 frames is exactly one breath)
 .build/release/MacTR --benchmark 120 # measure achievable LCD frame rate
+.build/release/MacTR --benchmark 480 --fps 24 --pipeline   # send the way the app does; count refreshes per frame
 .build/release/MacTR --smc-test      # diagnose built-in fan access
 ```
 
@@ -324,9 +449,9 @@ setting: **Settings → Display → Agent Token Usage → "Count cached-read tok
 Cache *writes* count either way — they are content sent for the first time that merely
 happens to be retained. Flipping the switch takes effect immediately; no rescan.
 
-With it off, a **`NO CACHE`** badge (`不含缓存` in Chinese) appears beside "Tokens Today"
-on the panel, tinted with that column's own accent. The default accounting is left
-unmarked — an unbadged card means exactly what it did before this setting existed.
+With it off, the "Tokens today" label on the panel reads **"Today, no cache"**
+(`今日（不含缓存）` in Chinese). The default accounting is left unmarked — a card that
+says "Tokens today" means exactly what it did before this setting existed.
 
 ### Claude quota: the one network request
 
@@ -362,6 +487,12 @@ MacTR makes that **one** request and shows the 5-hour and 7-day windows side by 
   bars simply disappear until Claude Code renews it during normal use.
 - At most one request every 5 minutes, backing off to 15 after a failure. It runs on a
   background thread and never blocks metrics collection.
+- The last answer, and the earliest time the endpoint may be asked again, are kept in
+  `~/Library/Caches/com.beret21.MacTR/claude-usage.json` (percentages and reset times
+  only, no token). A relaunch shows that answer first and does not ask again before it
+  is due — every launch used to ask, and a few of them in quick succession drew an
+  HTTP 429 and fifteen minutes with no quota bar. An answer more than six hours old is
+  no longer shown.
 - The request carries only the token — no transcript content, project names or machine
   details.
 
@@ -383,18 +514,17 @@ default browser when you choose it.
 - [beret21/MacTR](https://github.com/beret21/MacTR) — the original macOS driver this is built on
 - [thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux) — LY Bulk protocol reverse engineering
 - [fermion-star/apple_sensors](https://github.com/fermion-star/apple_sensors) — IOHIDEventSystemClient temperature reading
-- [kuroni/bongocat-osu](https://github.com/kuroni/bongocat-osu) — Bongo Cat sprite
-- Pikachu artwork via [PokeAPI/sprites](https://github.com/PokeAPI/sprites) — Pokémon is © Nintendo / Creatures / GAME FREAK; included here as a cosmetic homage only
 
-> The Bongo Cat and Pikachu are purely decorative. If you redistribute builds, note that
-> their artwork belongs to the respective owners — swap or remove the embedded
-> `BongoCatAsset.swift` / `PikachuAsset.swift` if that matters for your use.
+> Versions up to and including 1.4.7 had two decorative mascots, a Bongo Cat
+> ([kuroni/bongocat-osu](https://github.com/kuroni/bongocat-osu)) and a Pikachu
+> ([PokeAPI/sprites](https://github.com/PokeAPI/sprites); Pokémon is © Nintendo /
+> Creatures / GAME FREAK). Later versions have removed them.
 
 ## License
 
 MacTR is available under the [MIT License](LICENSE). Local packaged builds dynamically link
 libusb 1.0.30 (LGPL-2.1-or-later); its complete license and source information are bundled
-inside the app. Third-party artwork remains under its own terms.
+inside the app.
 
 ---
 

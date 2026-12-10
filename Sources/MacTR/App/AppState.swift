@@ -133,7 +133,8 @@ final class AppState {
             customScript: preferences.customScriptConfiguration,
             language: preferences.language,
             customScriptFontMode: preferences.customScriptFontMode,
-            countCachedTokens: preferences.countCachedTokens)
+            countCachedTokens: preferences.countCachedTokens,
+            displayOptions: preferences.displayOptions)
     }
 
     func stop() {
@@ -210,10 +211,12 @@ final class AppState {
             customScript: preferences.customScriptConfiguration,
             language: preferences.language,
             customScriptFontMode: preferences.customScriptFontMode,
-            countCachedTokens: preferences.countCachedTokens)
+            countCachedTokens: preferences.countCachedTokens,
+            displayOptions: preferences.displayOptions)
     }
 
-    /// Latest rendered frame for the on-Mac preview window
+    /// A new frame for the on-Mac preview window; nil when there is none yet
+    /// or the window already shows the latest.
     func currentFrame() -> CGImage? {
         engine?.currentFrame()
     }
@@ -261,7 +264,15 @@ struct EngineStatus: Sendable {
 final class DisplayEngine: @unchecked Sendable {
 
     private let statusCallback: @Sendable (EngineStatus) -> Void
-    private let usbQueue = DispatchQueue(label: "com.thermalvision.usb")
+    /// The frame loop lives on this queue, and how punctually its sleeps end
+    /// depends on the QoS it happens to run at: measured on an M4 Pro, a
+    /// user-initiated thread wakes about 3 ms after its deadline and a
+    /// utility one about 36 ms after — most of a frame at the film cadence.
+    /// Work reaches this queue from the main thread, from the IOKit hotplug
+    /// queue and from wake notifications, so the class is pinned here rather
+    /// than inherited from whichever of those got there first.
+    private let usbQueue = DispatchQueue(
+        label: "com.thermalvision.usb", qos: .userInitiated)
     private var device: USBDevice?
     private var hotplug: USBHotplug?
 
@@ -282,6 +293,13 @@ final class DisplayEngine: @unchecked Sendable {
         set { runningFlag.store(newValue, ordering: .releasing) }
     }
 
+    /// Whether the frame loop is between its first frame and the last one's
+    /// acknowledgement. Guarded by `loopState`; `stop()` waits on it.
+    private let loopState = NSCondition()
+    private var loopActive = false
+    /// Signalled by `stop()` to cut short the frame loop's idle sleep.
+    private let stopSignal = DispatchSemaphore(value: 0)
+
     private var frameCount = 0
     private var lastFrameSize = 0
     private let observerLock = NSLock()
@@ -296,14 +314,21 @@ final class DisplayEngine: @unchecked Sendable {
     private var customScriptFontMode: CustomScriptFontMode = .automatic
     private var language: AppLanguage = .simplifiedChinese
     private var countCachedTokens = true
+    private var displayOptions = DisplayOptions()
     private var previewActive = false
 
-    private let frameLock = NSLock()
-    private var latestFrame: CGImage?
     private var lastProgressStatusAt = Date.distantPast
+
+    /// Set MACTR_CADENCE_LOG to have the frame loop log, every ten seconds,
+    /// how many panel refreshes each frame stayed up. At 24 fps every frame
+    /// should read "2×"; a "3×" is a frame that reached the panel too late.
+    private let logsCadence =
+        ProcessInfo.processInfo.environment["MACTR_CADENCE_LOG"] != nil
 
     // Renderers
     private let monitorRenderer = MonitorRenderer()
+    /// Owned by the frame loop; keeps the panel-ready raster between frames.
+    private let frameEncoder = PanelFrameEncoder()
 
     init(statusCallback: @escaping @Sendable (EngineStatus) -> Void) {
         self.statusCallback = statusCallback
@@ -317,7 +342,8 @@ final class DisplayEngine: @unchecked Sendable {
         customScript: CustomScriptConfiguration,
         language: AppLanguage,
         customScriptFontMode: CustomScriptFontMode,
-        countCachedTokens: Bool
+        countCachedTokens: Bool,
+        displayOptions: DisplayOptions
     ) {
         enabled = true
         self.currentSet = set
@@ -328,12 +354,14 @@ final class DisplayEngine: @unchecked Sendable {
         self.customScriptFontMode = customScriptFontMode
         self.language = language
         self.countCachedTokens = countCachedTokens
+        self.displayOptions = displayOptions
         monitorRenderer.configure(
             performanceMode: performanceMode,
             customScript: customScript,
             language: language,
             customScriptFontMode: customScriptFontMode,
-            countCachedTokens: countCachedTokens)
+            countCachedTokens: countCachedTokens,
+            displayOptions: displayOptions)
 
         usbQueue.async { [weak self] in
             guard let self else { return }
@@ -348,10 +376,20 @@ final class DisplayEngine: @unchecked Sendable {
         enabled = false
         running = false
         monitorRenderer.stopMetrics()
-        frameLock.lock()
-        latestFrame = nil
-        frameLock.unlock()
         removeWorkspaceObservers()
+
+        // Let the frame on the wire finish before the caller moves on — to
+        // quitting, most of all. A panel whose last frame was sent but whose
+        // acknowledgement was never read refuses everything until someone
+        // reads it, and at 24 fps a frame is in flight most of the time. The
+        // loop is out within a frame; the limit is for a panel that has
+        // stopped answering.
+        stopSignal.signal()
+        let deadline = Date().addingTimeInterval(0.5)
+        loopState.lock()
+        while loopActive, loopState.wait(until: deadline) {}
+        loopState.unlock()
+
         usbQueue.async { [weak self] in
             self?.hotplug?.stop()
             self?.hotplug = nil
@@ -367,24 +405,19 @@ final class DisplayEngine: @unchecked Sendable {
         }
     }
 
-    /// Latest rendered frame for the on-Mac preview window (used while the LCD
-    /// is connected). While disconnected, preview rendering is the only producer.
+    /// A new frame for the on-Mac preview window, or nil if it already shows
+    /// the latest. While the LCD is connected this is the frame last sent to
+    /// it; while disconnected, preview rendering is the only producer.
     func currentFrame() -> CGImage? {
         if running {
-            frameLock.lock()
-            let frame = latestFrame
-            frameLock.unlock()
-            return frame
+            // Snapshotted on demand. The frame loop used to make an image of
+            // every frame in case this was called; it is called only while
+            // the preview window is open. nil when nothing new was drawn.
+            return monitorRenderer.latestImageForPreview()
         }
         guard previewActive else { return nil }
         monitorRenderer.startMetrics()
-        let frame = monitorRenderer.render()
-        if let frame {
-            frameLock.lock()
-            latestFrame = frame
-            frameLock.unlock()
-        }
-        return frame
+        return monitorRenderer.renderForPreview()
     }
 
     func updateSettings(
@@ -395,7 +428,8 @@ final class DisplayEngine: @unchecked Sendable {
         customScript: CustomScriptConfiguration,
         language: AppLanguage,
         customScriptFontMode: CustomScriptFontMode,
-        countCachedTokens: Bool
+        countCachedTokens: Bool,
+        displayOptions: DisplayOptions
     ) {
         log("[Engine] Settings updated: set=\(set.rawValue), brightness=\(brightness), performance=\(performanceMode.rawValue), rotate=\(rotate), cachedTokens=\(countCachedTokens)")
         self.currentSet = set
@@ -406,12 +440,14 @@ final class DisplayEngine: @unchecked Sendable {
         self.customScriptFontMode = customScriptFontMode
         self.language = language
         self.countCachedTokens = countCachedTokens
+        self.displayOptions = displayOptions
         monitorRenderer.configure(
             performanceMode: performanceMode,
             customScript: customScript,
             language: language,
             customScriptFontMode: customScriptFontMode,
-            countCachedTokens: countCachedTokens)
+            countCachedTokens: countCachedTokens,
+            displayOptions: displayOptions)
     }
 
     func setPreviewActive(_ active: Bool) {
@@ -541,17 +577,45 @@ final class DisplayEngine: @unchecked Sendable {
         defer { running = false }
         // Metrics already collecting in background via startMetrics()
 
-        var nextDeadline = DispatchTime.now()
+        // Frames leave on the transmitter's thread, not this one, so that the
+        // next frame can be drawn while the last is still on the wire. The
+        // panel's 24 fps leaves no room to do the two in turn: see
+        // FrameTransmitter.
+        let transmitter = FrameTransmitter(measuresCadence: logsCadence) { jpeg in
+            try LYProtocol.sendFrame(device: device, jpegData: jpeg)
+        }
+        loopState.lock()
+        loopActive = true
+        loopState.unlock()
+        defer {
+            loopState.lock()
+            loopActive = false
+            loopState.broadcast()
+            loopState.unlock()
+        }
+        // Whoever ended the loop closes the device next, on this queue.
+        // Nothing may still be writing to it by then. (Runs before the block
+        // above: `stop()` is told the loop is over only once this has.)
+        defer { try? transmitter.drain() }
+
+        var pacer = FramePacer()
+        let sleeper = PreciseSleeper()
+        func uptime() -> Double {
+            Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        }
+        var cadenceLoggedAt = uptime()
 
         while running && enabled {
-            // Adaptive frame rate: the device sustains ~19fps, but the dashboard's
-            // data only changes every ~2s. Run fast (15fps) ONLY while a column is
-            // animating (agent working → breathing, or done → blinking); otherwise
-            // idle at the configured interval to save CPU/power on this always-on app.
+            // Adaptive frame rate. The panel refreshes at 48 Hz, and the
+            // dashboard's data changes about once a second, so the loop runs at
+            // a film cadence (48 Hz ÷ 2) only while something is actually
+            // moving — an agent working or waiting, the fan turning — and
+            // otherwise ticks once per clock second. See FrameCadence.
+            let frameStart = uptime()
+            let frameStartWall = Date().timeIntervalSince1970
             let frameInterval = (currentSet == .systemMonitor)
                 ? monitorRenderer.preferredFrameInterval()
                 : performanceMode.idleFrameInterval
-            nextDeadline = nextDeadline + .milliseconds(Int(frameInterval * 1000))
 
             // autoreleasepool forces CG raster data / CGImage release each frame
             // Without this, Core Graphics caches hundreds of 3.6MB images → GB leak
@@ -564,24 +628,38 @@ final class DisplayEngine: @unchecked Sendable {
                 // and then never read.
                 let rotate180 = info.needsRotation != rotateDisplay
 
+                // At the panel's ceiling a frame has a refresh to catch, and
+                // is drawn while the one before it is still being sent.
+                let panelPaced = MotionTiming.isPanelPaced(frameInterval)
                 let jpeg: Data?
 
                 switch set {
                 case .systemMonitor:
-                    if let image = monitorRenderer.render() {
-                        frameLock.lock()
-                        latestFrame = image
-                        frameLock.unlock()
-                        jpeg = JPEGEncoder.encode(
-                            image, brightness: bright, rotate180: rotate180)
-                    } else {
-                        jpeg = nil
+                    let absorbed = monitorRenderer.renderFrame { frame in
+                        frameEncoder.absorb(
+                            frame, brightness: bright, rotate180: rotate180)
                     }
+                    jpeg = absorbed == true
+                        ? frameEncoder.jpeg(
+                            maxQuality: panelPaced
+                                ? JPEGEncoder.motionQuality
+                                : JPEGEncoder.stillQuality)
+                        : nil
                 }
 
                 if let jpeg {
+                    if let lead = MotionTiming.sendLead(for: frameInterval) {
+                        sleeper.sleep(frameStart + lead - uptime())
+                    }
                     do {
-                        try LYProtocol.sendFrame(device: device, jpegData: jpeg)
+                        // Returns when the frame before this one has been
+                        // acknowledged and this one has started on its way —
+                        // which, back to back, is what keeps the loop in step
+                        // with the panel. Any slower and nothing will follow
+                        // in time to learn what became of this frame, so wait
+                        // for it here.
+                        try transmitter.send(jpeg)
+                        if !panelPaced { try transmitter.drain() }
                         frameCount += 1
                         lastFrameSize = jpeg.count
                         if frameCount == 1 {
@@ -611,14 +689,30 @@ final class DisplayEngine: @unchecked Sendable {
                 }
             }  // autoreleasepool
 
-            // Sleep only the remaining time until next deadline
-            // If work took longer than interval, send next frame immediately
-            let now = DispatchTime.now()
-            if nextDeadline > now {
-                Thread.sleep(forTimeInterval: Double(nextDeadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000)
-            } else {
-                // Work exceeded interval — reset deadline to avoid cascading catch-up
-                nextDeadline = now
+            // Sleep only the remaining time until the next frame is due. If
+            // the work took longer than the interval, the pacer returns 0 and
+            // the next frame goes out immediately, without cascading catch-up.
+            let delay = pacer.delay(
+                interval: MotionTiming.timerInterval(for: frameInterval),
+                frameStart: frameStart,
+                frameStartWall: frameStartWall,
+                now: uptime())
+            if frameInterval < FramePacer.alignThreshold {
+                // Animation: which refresh a frame lands on is decided here.
+                sleeper.sleep(delay)
+            } else if delay > 0 {
+                // Idle, for up to two seconds: `stop()` must not have to wait
+                // that out, so this is the one sleep it can interrupt.
+                _ = stopSignal.wait(timeout: .now() + delay)
+            }
+
+            if logsCadence, uptime() - cadenceLoggedAt >= 10 {
+                cadenceLoggedAt = uptime()
+                let holds = transmitter.takeHolds()
+                if !holds.isEmpty {
+                    log("[Cadence] refreshes per frame: "
+                        + FrameTransmitter.describe(holds: holds))
+                }
             }
         }
     }
@@ -714,6 +808,13 @@ final class DisplayEngine: @unchecked Sendable {
         deviceInfo: DeviceInfo? = nil,
         message: String
     ) {
+        // Checked before the status is built: this runs once per frame, and at
+        // an animation cadence all but one call a second ends right here.
+        if state == .running, message == "Active" {
+            let now = Date()
+            guard now.timeIntervalSince(lastProgressStatusAt) >= 1 else { return }
+            lastProgressStatusAt = now
+        }
         let status = EngineStatus(
             state: state,
             deviceInfo: deviceInfo,
@@ -721,11 +822,6 @@ final class DisplayEngine: @unchecked Sendable {
             frameCount: frameCount,
             lastFrameSize: lastFrameSize,
             customScriptSnapshot: monitorRenderer.customScriptSnapshot())
-        if status.connected, message == "Active" {
-            let now = Date()
-            guard now.timeIntervalSince(lastProgressStatusAt) >= 1 else { return }
-            lastProgressStatusAt = now
-        }
         statusCallback(status)
     }
 }

@@ -49,6 +49,9 @@ enum PerformanceMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Seconds between frames while nothing on screen is moving. The clock's
+    /// seconds are then the only thing that changes, so there is nothing to
+    /// gain from drawing faster than they tick.
     var idleFrameInterval: Double {
         switch self {
         case .eco: 2.0
@@ -57,19 +60,44 @@ enum PerformanceMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Frame rate while an agent is working or waiting, or the CPU is busy —
+    /// an agent card is moving and somebody is probably looking.
+    ///
+    /// Every rate here is the panel's 48 Hz refresh divided by a whole number
+    /// (see `MotionTiming`), so each frame is held for the same number of
+    /// refreshes. 24 is the film cadence and the most the panel accepts; 30
+    /// could not be delivered, and would alternate one- and two-refresh holds
+    /// if it could.
+    ///
+    /// The steps are far apart on purpose, because what a frame costs is
+    /// mostly its JPEG, and that is paid per frame: measured driving the
+    /// panel, 2 fps takes about 5% of one core, 12 fps about 25% and 24 fps
+    /// about 42%. Eco's rate is the one it has always had, and Eco is the
+    /// default.
     var activeFramesPerSecond: Double {
         switch self {
-        case .eco: 2
-        case .balanced: 4
-        case .smooth: 10
+        case .eco: MotionTiming.panelRefreshHz / 24      // 2
+        case .balanced: MotionTiming.panelRefreshHz / 4  // 12
+        case .smooth: MotionTiming.panelRefreshHz / 2    // 24
         }
     }
 
+    /// Frame rate while the only thing moving is the fan rotor. That is the
+    /// state a desktop Mac sits in around the clock, for a 26 pt icon, so
+    /// every mode but Smooth gives it half the active rate.
     var fanFramesPerSecond: Double {
         switch self {
-        case .eco: 1
-        case .balanced: 2
-        case .smooth: 6
+        case .eco: MotionTiming.panelRefreshHz / 48      // 1
+        case .balanced: MotionTiming.panelRefreshHz / 8  // 6
+        case .smooth: MotionTiming.panelRefreshHz / 2    // 24
+        }
+    }
+
+    func frameInterval(for cadence: FrameCadence) -> Double {
+        switch cadence {
+        case .idle: idleFrameInterval
+        case .fan: 1 / fanFramesPerSecond
+        case .active: 1 / activeFramesPerSecond
         }
     }
 
@@ -138,6 +166,9 @@ final class AppPreferences {
         static let customScriptIntervalSeconds = "customScriptIntervalSeconds"
         static let customScriptFontMode = "customScriptFontMode"
         static let countCachedTokens = "countCachedTokens"
+        static let showSeconds = "showSeconds"
+        static let showProcessCount = "showProcessCount"
+        static let ambientWhenIdle = "ambientWhenIdle"
     }
 
     private let defaults: UserDefaults
@@ -272,6 +303,29 @@ final class AppPreferences {
         didSet { save(countCachedTokens, forKey: Key.countCachedTokens) }
     }
 
+    /// Seconds on the clock card. Off unless asked for: see `DisplayOptions`.
+    var showSeconds: Bool {
+        didSet { save(showSeconds, forKey: Key.showSeconds) }
+    }
+
+    /// The process count on the clock card. Off unless asked for.
+    var showProcessCount: Bool {
+        didSet { save(showProcessCount, forKey: Key.showProcessCount) }
+    }
+
+    /// Give the large cards to the clock and the custom card while both
+    /// agents are idle. On unless turned off.
+    var ambientWhenIdle: Bool {
+        didSet { save(ambientWhenIdle, forKey: Key.ambientWhenIdle) }
+    }
+
+    var displayOptions: DisplayOptions {
+        DisplayOptions(
+            showSeconds: showSeconds,
+            showProcessCount: showProcessCount,
+            ambientWhenIdle: ambientWhenIdle)
+    }
+
     var customScriptConfiguration: CustomScriptConfiguration {
         CustomScriptConfiguration(
             enabled: customScriptEnabled,
@@ -309,9 +363,11 @@ final class AppPreferences {
         {
             performanceMode = mode
         } else {
-            // v1.4.1 deliberately moves the default away from the old 15fps-heavy
-            // behavior. Users can opt back into Smooth from Settings.
-            performanceMode = .balanced
+            // Eco is the default: the app is left running for days, and two
+            // frames a second while something moves is the least it can do
+            // and still look alive. Balanced and Smooth are a choice to spend
+            // more for smoother motion.
+            performanceMode = .eco
         }
 
         rotateDisplay = defaults.bool(forKey: Key.rotateDisplay)
@@ -355,6 +411,10 @@ final class AppPreferences {
 
         countCachedTokens = defaults.object(forKey: Key.countCachedTokens) == nil
             ? true : defaults.bool(forKey: Key.countCachedTokens)
+        showSeconds = defaults.bool(forKey: Key.showSeconds)
+        showProcessCount = defaults.bool(forKey: Key.showProcessCount)
+        ambientWhenIdle = defaults.object(forKey: Key.ambientWhenIdle) == nil
+            ? true : defaults.bool(forKey: Key.ambientWhenIdle)
     }
 
     nonisolated static func normalizeMinutes(_ value: Int) -> Int {

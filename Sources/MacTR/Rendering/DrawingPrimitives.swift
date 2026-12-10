@@ -32,35 +32,21 @@ enum Draw {
         ctx.restoreGState()
     }
 
-    // MARK: - Panel
+    // MARK: - Card
 
-    /// Draw a rounded panel with accent color top bar.
-    /// Assumes flipped context (Y=0 at top).
-    static func panel(_ ctx: CGContext, x: Int, y: Int, w: Int, h: Int, accent: CGColor) {
-        let rect = CGRect(x: x, y: y, width: w, height: h)
-        let path = CGPath(roundedRect: rect, cornerWidth: 16, cornerHeight: 16, transform: nil)
+    /// The rounded rectangle a group of readings sits on. Assumes a flipped
+    /// context (Y=0 at top).
+    ///
+    /// Cards used to carry a 3 pt bar in a colour of their own along the top
+    /// edge, with a glow under it: six hues in a row across the top of the
+    /// panel, the most saturated thing on it, saying nothing.
+    static func card(_ ctx: CGContext, rect: CGRect) {
+        let path = CGPath(
+            roundedRect: rect, cornerWidth: Layout.cardRadius,
+            cornerHeight: Layout.cardRadius, transform: nil)
         ctx.setFillColor(Color.panelBG)
         ctx.addPath(path)
         ctx.fillPath()
-
-        // Accent bar at top (y is top in flipped coords)
-        let barRect = CGRect(x: x + 2, y: y, width: w - 4, height: 3)
-        let barPath = CGPath(roundedRect: barRect, cornerWidth: 2, cornerHeight: 2, transform: nil)
-        ctx.setFillColor(accent)
-        ctx.addPath(barPath)
-        ctx.fillPath()
-
-        // Subtle glow below accent
-        for i in 0..<6 {
-            let t = 1.0 - Double(i) / 6.0
-            let alpha = 0.12 * t
-            ctx.setStrokeColor(accent.copy(alpha: CGFloat(alpha)) ?? accent)
-            ctx.setLineWidth(1)
-            let lineY = CGFloat(y + 4 + i)
-            ctx.move(to: CGPoint(x: CGFloat(x + 2), y: lineY))
-            ctx.addLine(to: CGPoint(x: CGFloat(x + w - 2), y: lineY))
-            ctx.strokePath()
-        }
     }
 
     // MARK: - Arc Gauge
@@ -166,6 +152,18 @@ enum Draw {
         text(ctx, string, x: Int(x), y: y, font: font, color: color)
     }
 
+    /// Draw text ending at `right`. Returns where it starts, so a label can
+    /// be set to its left.
+    @discardableResult
+    static func textRight(
+        _ ctx: CGContext, _ string: String, right: Int, y: Int,
+        font: NSFont, color: CGColor
+    ) -> Int {
+        let x = Int((CGFloat(right) - TextMetrics.width(of: string, font: font)).rounded(.down))
+        text(ctx, string, x: x, y: y, font: font, color: color)
+        return x
+    }
+
     // MARK: - Line
 
     static func line(
@@ -178,16 +176,29 @@ enum Draw {
         ctx.strokePath()
     }
 
-    // MARK: - Sparkline (trend graph)
+    // MARK: - Network chart
 
-    /// Draw a mirrored download/upload chart. Current values are repeated inside
-    /// their respective halves so the direction remains obvious at a glance.
+    /// How tall a bar is for a rate, as a share of its half of the chart.
+    ///
+    /// Logarithmic against a fixed full scale of 100 MB/s: 10 KB/s is a fifth
+    /// of the height, 1 MB/s three fifths, 10 MB/s four fifths. The chart used
+    /// to be scaled to the tallest bar in its own window, so thirty seconds of
+    /// 20 KB/s background chatter filled it exactly as a 30 MB/s download did
+    /// and its shape said nothing about how much was moving. With a scale that
+    /// does not move, height is the magnitude, and a glance reads it.
+    static func networkBarShare(_ bytesPerSecond: Double) -> Double {
+        guard bytesPerSecond > 0 else { return 0 }
+        let fullScale = log10(1 + 100_000_000.0 / 1_000)
+        return min(log10(1 + bytesPerSecond / 1_000) / fullScale, 1)
+    }
+
+    /// Draw a mirrored download/upload chart: download rising from the centre
+    /// line, upload hanging from it.
     static func mirrorBarChart(
         _ ctx: CGContext,
         topValues: [Double], bottomValues: [Double],
         x: Int, y: Int, w: Int, h: Int,
-        topColor: CGColor, bottomColor: CGColor,
-        topCallout: String, bottomCallout: String
+        topColor: CGColor, bottomColor: CGColor
     ) {
         guard h > 12 else { return }
         let midY = CGFloat(y + h / 2)
@@ -195,91 +206,52 @@ enum Draw {
         let count = max(topValues.count, bottomValues.count)
         guard count > 0 else { return }
 
-        let barW = max(1, CGFloat(w) / CGFloat(count))
-        let topMax = topValues.max() ?? 1
-        let botMax = bottomValues.max() ?? 1
-        let maxVal = max(topMax, botMax, 1)
-        let topNormalFill = topColor.copy(alpha: 0.8) ?? topColor
-        let bottomNormalFill = bottomColor.copy(alpha: 0.8) ?? bottomColor
-        let elevatedFill = Color.orange.copy(alpha: 0.8) ?? Color.orange
-        let highFill = Color.red.copy(alpha: 0.8) ?? Color.red
+        // Columns butt against each other on whole pixels. With a gap
+        // between them, sixty columns in 234 pt came out 2.9 pt wide and a
+        // pixel apart — a picket fence that shimmered more than it charted.
+        func edge(_ index: Int) -> CGFloat {
+            CGFloat(x) + (CGFloat(index) * CGFloat(w) / CGFloat(count)).rounded()
+        }
 
         // Center axis
-        ctx.setStrokeColor(Color.border)
-        ctx.setLineWidth(0.5)
-        ctx.move(to: CGPoint(x: CGFloat(x), y: midY))
-        ctx.addLine(to: CGPoint(x: CGFloat(x + w), y: midY))
-        ctx.strokePath()
+        ctx.setFillColor(Color.border)
+        ctx.fill(CGRect(x: CGFloat(x), y: midY, width: CGFloat(w), height: 1))
 
-        // Top bars (grow upward)
+        // Top columns (grow upward)
+        ctx.setFillColor(topColor)
         for (i, val) in topValues.enumerated() {
-            let barH = CGFloat(val / maxVal) * (halfH - 1)
-            if barH < 0.5 { continue }
-            let bx = CGFloat(x) + CGFloat(i) * barW
-            let fillColor: CGColor = switch Color.networkRateBand(val) {
-            case .normal: topNormalFill
-            case .elevated: elevatedFill
-            case .high: highFill
-            }
-            ctx.setFillColor(fillColor)
-            ctx.fill(CGRect(x: bx, y: midY - barH, width: max(barW - 1, 1), height: barH))
+            let barH = (CGFloat(networkBarShare(val)) * (halfH - 1)).rounded()
+            if barH < 1 { continue }
+            ctx.fill(CGRect(
+                x: edge(i), y: midY - barH, width: edge(i + 1) - edge(i), height: barH))
         }
 
-        // Bottom bars (grow downward)
+        // Bottom columns (grow downward)
+        ctx.setFillColor(bottomColor)
         for (i, val) in bottomValues.enumerated() {
-            let barH = CGFloat(val / maxVal) * (halfH - 1)
-            if barH < 0.5 { continue }
-            let bx = CGFloat(x) + CGFloat(i) * barW
-            let fillColor: CGColor = switch Color.networkRateBand(val) {
-            case .normal: bottomNormalFill
-            case .elevated: elevatedFill
-            case .high: highFill
-            }
-            ctx.setFillColor(fillColor)
-            ctx.fill(CGRect(x: bx, y: midY, width: max(barW - 1, 1), height: barH))
+            let barH = (CGFloat(networkBarShare(val)) * (halfH - 1)).rounded()
+            if barH < 1 { continue }
+            ctx.fill(CGRect(
+                x: edge(i), y: midY + 1, width: edge(i + 1) - edge(i), height: barH))
         }
-
-        let calloutFont = Fonts.system(12, weight: .semibold)
-        let latestTopColor = Color.forNetworkRate(
-            topValues.last ?? 0, normal: topColor)
-        let latestBottomColor = Color.forNetworkRate(
-            bottomValues.last ?? 0, normal: bottomColor)
-        drawChartCallout(
-            ctx, topCallout, x: x + 6, y: y + 7,
-            font: calloutFont, color: latestTopColor)
-        drawChartCallout(
-            ctx, bottomCallout, x: x + 6, y: Int(midY) + 7,
-            font: calloutFont, color: latestBottomColor)
     }
 
-    private static func drawChartCallout(
-        _ ctx: CGContext,
-        _ value: String,
-        x: Int,
-        y: Int,
-        font: NSFont,
-        color: CGColor
-    ) {
-        let size = TextMetrics.size(of: value, font: font)
-        let rectX = CGFloat(x - 4)
-        let rectY = CGFloat(y - 2)
-        let rectWidth = ceil(size.width) + 8
-        let rectHeight = ceil(size.height) + 4
-        let rect = CGRect(
-            x: rectX, y: rectY,
-            width: rectWidth, height: rectHeight)
-        ctx.setFillColor(Color.panelBG.copy(alpha: 0.82) ?? Color.panelBG)
-        ctx.addPath(CGPath(
-            roundedRect: rect, cornerWidth: 5, cornerHeight: 5, transform: nil))
-        ctx.fillPath()
-        text(ctx, value, x: x, y: y, font: font, color: color)
+    /// A rate as a number and its unit, for setting the two in different
+    /// sizes: ("12.4", "MB/s"). One decimal below a hundred of the unit and
+    /// none above — "967 KB/s", not "967.0 KB/s".
+    static func splitBytesPerSec(_ bps: Double) -> (value: String, unit: String) {
+        func figure(_ value: Double) -> String {
+            String(format: value < 99.95 ? "%.1f" : "%.0f", value)
+        }
+        if bps >= 1_000_000_000 { return (figure(bps / 1e9), "GB/s") }
+        if bps >= 1_000_000 { return (figure(bps / 1e6), "MB/s") }
+        if bps >= 1_000 { return (figure(bps / 1e3), "KB/s") }
+        return (String(format: "%.0f", bps), "B/s")
     }
 
     /// Format bytes per second to human-readable string
     static func formatBytesPerSec(_ bps: Double) -> String {
-        if bps >= 1_000_000_000 { return String(format: "%.1f GB/s", bps / 1e9) }
-        if bps >= 1_000_000 { return String(format: "%.1f MB/s", bps / 1e6) }
-        if bps >= 1_000 { return String(format: "%.1f KB/s", bps / 1e3) }
-        return String(format: "%.0f B/s", bps)
+        let parts = splitBytesPerSec(bps)
+        return "\(parts.value) \(parts.unit)"
     }
 }

@@ -88,6 +88,12 @@ enum L10nKey: CaseIterable, Sendable {
     case agentTokenUsage
     case countCachedTokens
     case countCachedTokensHint
+    case dashboardContent
+    case showSeconds
+    case showSecondsHint
+    case showProcessCount
+    case ambientWhenIdle
+    case ambientWhenIdleHint
 
     // Custom card settings
     case customScriptCard
@@ -183,7 +189,7 @@ enum L10nKey: CaseIterable, Sendable {
 
     // Dashboard
     case cpuTemperature
-    case cpuLoadOneMinute
+    case cpuLoad
     case gpuRender
     case gpuTiler
     case gpuMemory
@@ -191,12 +197,12 @@ enum L10nKey: CaseIterable, Sendable {
     case memoryCritical
     case memoryPressure
     case memoryNormal
-    case memoryBreakdown
+    case memoryActive
+    case memoryWired
+    case memoryCompressed
+    case memorySwap
     case network
-    case thirtySeconds
-    case download
-    case upload
-    case scriptStateOK
+    case networkPeak
     case scriptStateRun
     case scriptStateError
     case scriptStateReady
@@ -208,12 +214,12 @@ enum L10nKey: CaseIterable, Sendable {
     case customCardSettingsPath
     case runningEllipsis
     case noOutput
-    case lastRun
     case fanless
     case fanUnavailable
     case uptimeLine
-    case processLine
-    case aiAgents
+    case disk
+    case diskFree
+    case processes
     case notFound
     case now
     case minutesAgo
@@ -221,14 +227,19 @@ enum L10nKey: CaseIterable, Sendable {
     case daysAgo
     case noSession
     case step
-    case idle
+    case agentWorking
+    case agentWorkingFor
+    case agentWaiting
+    case agentIdleFor
+    case otherSessionsWorking
+    case otherSessionsWaiting
     case todayTokens
-    case netTokensBadge
+    /// The same total with cache reads left out. Both accounting modes print
+    /// numbers an order of magnitude apart, so the label has to say which.
+    case todayTokensNet
     case tokenInput
     case tokenOutput
-    case quotaRemaining
-    /// Shorter form used when a column shows more than one rate-limit window
-    /// and each only gets half the width.
+    /// What is left of a rate-limit window.
     case quotaRemainingCompact
     case resetDays
     case resetHours
@@ -297,17 +308,17 @@ enum AppLocalization {
         .balanced: Pair(zhHans: "均衡", english: "Balanced"),
         .smooth: Pair(zhHans: "流畅", english: "Smooth"),
         .ecoDetail: Pair(
-            zhHans: "CPU 占用最低；动画约 0.5–2 fps，指标刷新频率较低。",
-            english: "Lowest CPU use; 0.5–2 fps with slower metric refresh."),
+            zhHans: "默认，适合长期运行。CPU 占用最低；动画 2 fps，空闲时每 2 秒一帧，指标刷新频率较低。",
+            english: "The default, for always-on use. Lowest CPU use; 2 fps animation, one frame every 2 s when idle, slower metrics."),
         .balancedDetail: Pair(
-            zhHans: "适合长期运行；动画约 1–4 fps。",
-            english: "Recommended for always-on use; 1–4 fps."),
+            zhHans: "动画 12 fps，空闲时每秒一帧。CPU 占用明显高于节能。",
+            english: "12 fps animation, one frame a second when idle. Noticeably more CPU than Eco."),
         .smoothDetail: Pair(
-            zhHans: "动画更流畅，约 2–10 fps，但会增加 CPU 占用。",
-            english: "Smoother 2–10 fps animation with higher CPU use."),
+            zhHans: "所有动画（含风扇）保持 24 fps（电影帧率，面板上限），空闲时每 0.5 秒一帧。CPU 占用最高。",
+            english: "Every animation, the fan included, at 24 fps — the film cadence and the panel's limit; a frame every 0.5 s when idle. Highest CPU use."),
         .balancedHint: Pair(
-            zhHans: "均衡模式会降低动画与指标刷新频率，但不会省略任何仪表盘数据。",
-            english: "Balanced lowers animation and metric cadence without removing any dashboard data."),
+            zhHans: "各模式只影响动画帧率与指标刷新频率，不会省略任何仪表盘数据。",
+            english: "Modes change only animation and metric cadence; no dashboard data is ever left out."),
 
         .displaySet: Pair(zhHans: "显示内容", english: "Display Set"),
         .activeSet: Pair(zhHans: "当前内容", english: "Active Set"),
@@ -320,6 +331,24 @@ enum AppLocalization {
         .rotationHint: Pair(
             zhHans: "如果实体屏幕画面上下颠倒，请启用此选项。",
             english: "Enable if the physical display appears upside down."),
+        .dashboardContent: Pair(zhHans: "面板内容", english: "Dashboard"),
+        .showSeconds: Pair(zhHans: "时钟显示秒", english: "Show seconds on the clock"),
+        .showSecondsHint: Pair(
+            zhHans: "开启后面板至少每秒刷新一次；节能模式下的空闲刷新会从 2 秒一次变为 1 秒一次。",
+            english: "On, the panel is redrawn at least once a second; in Eco mode "
+                + "that is twice as often as an idle panel otherwise is."),
+        .showProcessCount: Pair(
+            zhHans: "时钟卡片显示进程数", english: "Show the process count on the clock card"),
+        .ambientWhenIdle: Pair(
+            zhHans: "Agent 都空闲时切换为时钟布局",
+            english: "Switch to the clock layout when both agents are idle"),
+        .ambientWhenIdleHint: Pair(
+            zhHans: "Claude 和 Codex 都空闲超过 30 分钟后，时钟和自定义卡片换到右侧两张大卡片，"
+                + "Agent 收成左侧的两张小卡片；任何一个开始工作或等你回复时立即换回。",
+            english: "Once Claude and Codex have both been idle for 30 minutes, the clock "
+                + "and the custom card take the two large cards on the right and the agents "
+                + "fold into two small ones; it switches back the moment either is working "
+                + "or waiting for you."),
         .agentTokenUsage: Pair(zhHans: "Agent Token 用量", english: "Agent Token Usage"),
         .countCachedTokens: Pair(
             zhHans: "计入缓存读取的 Token",
@@ -436,8 +465,8 @@ enum AppLocalization {
         .paused: Pair(zhHans: "已手动暂停", english: "Paused"),
         .pausedBySchedule: Pair(zhHans: "已按每日计划暂停", english: "Paused by daily schedule"),
 
-        .cpuTemperature: Pair(zhHans: "温度", english: "TEMP"),
-        .cpuLoadOneMinute: Pair(zhHans: "1 分钟负载", english: "LOAD 1M"),
+.cpuTemperature: Pair(zhHans: "温度", english: "TEMP"),
+        .cpuLoad: Pair(zhHans: "负载", english: "LOAD"),
         .gpuRender: Pair(zhHans: "渲染", english: "RENDER"),
         .gpuTiler: Pair(zhHans: "分块", english: "TILER"),
         .gpuMemory: Pair(zhHans: "显存", english: "MEM"),
@@ -445,47 +474,52 @@ enum AppLocalization {
         .memoryCritical: Pair(zhHans: "严重", english: "CRITICAL"),
         .memoryPressure: Pair(zhHans: "有压力", english: "PRESSURE"),
         .memoryNormal: Pair(zhHans: "正常", english: "NORMAL"),
-        .memoryBreakdown: Pair(
-            zhHans: "活 %.1f  常 %.1f  压 %.1f  可 %.1f",
-            english: "A %.1f  W %.1f  C %.1f  F %.1f"),
+        .memoryActive: Pair(zhHans: "活跃", english: "ACTIVE"),
+        .memoryWired: Pair(zhHans: "常驻", english: "WIRED"),
+        .memoryCompressed: Pair(zhHans: "压缩", english: "COMP."),
+        .memorySwap: Pair(zhHans: "交换", english: "SWAP"),
         .network: Pair(zhHans: "网络", english: "NETWORK"),
-        .thirtySeconds: Pair(zhHans: "30 秒", english: "30 SEC"),
-        .download: Pair(zhHans: "下载", english: "DOWN"),
-        .upload: Pair(zhHans: "上传", english: "UP"),
-        .scriptStateOK: Pair(zhHans: "成功", english: "OK"),
-        .scriptStateRun: Pair(zhHans: "运行", english: "RUN"),
+        .networkPeak: Pair(zhHans: "峰值", english: "PEAK"),
+        .scriptStateRun: Pair(zhHans: "运行中", english: "RUNNING"),
         .scriptStateError: Pair(zhHans: "错误", english: "ERROR"),
         .scriptStateReady: Pair(zhHans: "就绪", english: "READY"),
         .scriptStateOff: Pair(zhHans: "关闭", english: "OFF"),
-        .scriptStateSetup: Pair(zhHans: "配置", english: "SETUP"),
+        .scriptStateSetup: Pair(zhHans: "待配置", english: "SETUP"),
         .scriptOff: Pair(zhHans: "脚本已关闭", english: "SCRIPT OFF"),
         .addScript: Pair(zhHans: "添加脚本", english: "ADD SCRIPT"),
         .enableInSettings: Pair(zhHans: "请在设置中启用", english: "Enable in Settings"),
         .customCardSettingsPath: Pair(zhHans: "设置 › 自定义卡片", english: "Settings › Custom Card"),
         .runningEllipsis: Pair(zhHans: "正在运行…", english: "Running…"),
         .noOutput: Pair(zhHans: "（暂无输出）", english: "(no output)"),
-        .lastRun: Pair(zhHans: "上次 %@", english: "LAST %@"),
         .fanless: Pair(zhHans: "无风扇", english: "FANLESS"),
         .fanUnavailable: Pair(zhHans: "风扇 N/A", english: "FAN N/A"),
-        // Two lines instead of one combined string — see renderClockAndFan.
         .uptimeLine: Pair(zhHans: "运行 %@", english: "UP %@"),
-        .processLine: Pair(zhHans: "%d 个进程", english: "%d PROCS"),
-        .aiAgents: Pair(zhHans: "AI 助手", english: "AI AGENTS"),
+        .disk: Pair(zhHans: "磁盘", english: "DISK"),
+        .diskFree: Pair(zhHans: "剩余 %@", english: "%@ free"),
+        .processes: Pair(zhHans: "进程", english: "PROCS"),
         .notFound: Pair(zhHans: "未找到", english: "not found"),
-        .now: Pair(zhHans: "刚刚", english: "now"),
+        .now: Pair(zhHans: "刚刚", english: "just now"),
         .minutesAgo: Pair(zhHans: "%d 分钟前", english: "%dm ago"),
         .hoursAgo: Pair(zhHans: "%d 小时前", english: "%dh ago"),
         .daysAgo: Pair(zhHans: "%d 天前", english: "%dd ago"),
         .noSession: Pair(zhHans: "暂无会话", english: "no session"),
         .step: Pair(zhHans: "步骤 %d/%d", english: "Step %d/%d"),
-        .idle: Pair(zhHans: "空闲", english: "Idle"),
-        .todayTokens: Pair(zhHans: "今日 Token", english: "Tokens Today"),
-        // Marks a total that excludes cache reads. Must stay short — it sits
-        // inline beside the label on a 1920x480 panel.
-        .netTokensBadge: Pair(zhHans: "不含缓存", english: "NO CACHE"),
+        // The three things an agent card says at its top right. Read from
+        // across a desk, so each is a word or two.
+        .agentWorking: Pair(zhHans: "工作中", english: "WORKING"),
+        // Once the transcript has been silent long enough for "is it stuck?"
+        // to be the question: how long the step in hand has been running.
+        .agentWorkingFor: Pair(zhHans: "工作中 · 已 %d 分钟", english: "WORKING · %d MIN"),
+        .agentWaiting: Pair(zhHans: "等你回复", english: "YOUR TURN"),
+        .agentIdleFor: Pair(zhHans: "空闲 · %@", english: "idle · %@"),
+        // Beside the agent's name, when it has more sessions going than the
+        // one the card shows.
+        .otherSessionsWorking: Pair(zhHans: "另有 %d 个在工作", english: "+%d working"),
+        .otherSessionsWaiting: Pair(zhHans: "另有 %d 个在等你", english: "+%d waiting"),
+        .todayTokens: Pair(zhHans: "今日 Token", english: "Tokens today"),
+        .todayTokensNet: Pair(zhHans: "今日（不含缓存）", english: "Today, no cache"),
         .tokenInput: Pair(zhHans: "输入", english: "In"),
         .tokenOutput: Pair(zhHans: "输出", english: "Out"),
-        .quotaRemaining: Pair(zhHans: "剩余额度 %.0f%%", english: "%.0f%% quota left"),
         .quotaRemainingCompact: Pair(zhHans: "剩余 %.0f%%", english: "%.0f%% left"),
         .resetDays: Pair(zhHans: "%d 天后重置", english: "resets in %dd"),
         .resetHours: Pair(zhHans: "%d 小时后重置", english: "resets in %dh"),

@@ -257,8 +257,8 @@ Releases retain version history and GitHub-generated source archives only; those
 That was decided while the UI still carried two decorative third-party mascots, a Bongo
 Cat and a Pikachu, whose artwork this project does not own. Versions up to and
 including 1.4.7 still contain that artwork: do not redistribute builds of those
-versions. Later versions have removed both mascots and their assets, and neither the
-source nor an app built from it contains third-party artwork any longer.
+versions. 1.5.0 removed both mascots and their assets, and neither the source nor an
+app built from it contains third-party artwork any longer.
 
 ## Hardware
 
@@ -340,7 +340,7 @@ dist/v<version>/app-icon.png
 ```
 
 `<version>` is `CFBundleShortVersionString` from `Sources/MacTR/Resources/Info.plist`
-(for example `1.4.7`). Under `dist/`, the first three are the distributable artifacts;
+(for example `1.5.0`). Under `dist/`, the first three are the distributable artifacts;
 the last two are icon copies produced along the way.
 
 ### 4. Verify the packages
@@ -524,7 +524,7 @@ default browser when you choose it.
 > Versions up to and including 1.4.7 had two decorative mascots, a Bongo Cat
 > ([kuroni/bongocat-osu](https://github.com/kuroni/bongocat-osu)) and a Pikachu
 > ([PokeAPI/sprites](https://github.com/PokeAPI/sprites); Pokémon is © Nintendo /
-> Creatures / GAME FREAK). Later versions have removed them.
+> Creatures / GAME FREAK). 1.5.0 removed them.
 
 ## License
 

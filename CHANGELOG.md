@@ -2,7 +2,7 @@
 
 All notable changes to MacTR are documented here.
 
-## [Unreleased]
+## [1.5.0] - 2026-12-11
 
 ### Added
 

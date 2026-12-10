@@ -148,13 +148,19 @@ struct DailyScheduleCalculatorTests {
         // Defaults to on, so the assertion below is meaningful only if it is
         // flipped off here.
         #expect(AppPreferences(defaults: defaults).countCachedTokens)
+        // Eco is the mode a fresh install runs in.
+        #expect(AppPreferences(defaults: defaults).performanceMode == .eco)
+        // What a fresh install's panel shows: the clock layout when idle,
+        // no seconds, no process count.
+        #expect(AppPreferences(defaults: defaults).displayOptions == DisplayOptions())
 
         let first = AppPreferences(defaults: defaults)
         first.language = .english
         first.countCachedTokens = false
         first.brightness = 9
-        first.refreshInterval = 2
-        first.performanceMode = .eco
+        // Not the default, or its surviving would prove nothing.
+        first.refreshInterval = 0.5
+        first.performanceMode = .smooth
         first.rotateDisplay = true
         first.autoShowPreviewWhenDisconnected = true
         first.customScriptEnabled = true
@@ -167,13 +173,18 @@ struct DailyScheduleCalculatorTests {
         first.automaticStartEnabled = false
         first.startMinutes = 7 * 60 + 15
         first.closeMinutes = 22 * 60 + 45
+        first.showSeconds = true
+        first.showProcessCount = true
+        first.ambientWhenIdle = false
 
         let restored = AppPreferences(defaults: defaults)
+        #expect(restored.displayOptions == DisplayOptions(
+            showSeconds: true, showProcessCount: true, ambientWhenIdle: false))
         #expect(restored.language == .english)
         #expect(!restored.countCachedTokens)
         #expect(restored.brightness == 9)
-        #expect(restored.refreshInterval == 2)
-        #expect(restored.performanceMode == .eco)
+        #expect(restored.refreshInterval == 0.5)
+        #expect(restored.performanceMode == .smooth)
         #expect(restored.rotateDisplay)
         #expect(restored.autoShowPreviewWhenDisconnected)
         #expect(restored.customScriptEnabled)

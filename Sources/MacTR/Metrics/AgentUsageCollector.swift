@@ -198,6 +198,56 @@ struct QuotaWindow: Sendable, Equatable {
     }
 }
 
+/// Where a session's latest turn stands, read off the end of its transcript.
+enum TurnPhase: Equatable, Sendable {
+    /// The agent's last word was to the user, or it is asking for approval.
+    case awaitingUser
+    /// A tool call has gone out and its result has not come back.
+    case toolRunning
+    /// Mid-turn with nothing outstanding: the model is writing its next step.
+    case generating
+    /// Nothing is owed by either side — the user stopped the turn, or there
+    /// has been no turn.
+    case stopped
+
+    /// How long the transcript may go unwritten in this phase and the agent
+    /// still be taken to be working.
+    ///
+    /// It was 90 seconds whatever the phase, and a transcript says nothing
+    /// while a command runs — so the card went back to "idle" a minute and a
+    /// half into every build and every test run. A call that is still out is
+    /// now believed for half an hour. Between steps there is only the model
+    /// to wait for, which a long think keeps quiet for minutes, not tens of
+    /// them.
+    var workingLimit: Int {
+        switch self {
+        case .toolRunning: 1800
+        case .generating: 300
+        case .awaitingUser, .stopped: 0
+        }
+    }
+
+    /// An unanswered reply stops asking after a quarter of an hour: a session
+    /// left overnight should not be amber all the next day.
+    static let waitingLimit = 900
+
+    func isWorking(quietFor seconds: Int) -> Bool {
+        seconds < workingLimit
+    }
+
+    func isWaiting(quietFor seconds: Int) -> Bool {
+        self == .awaitingUser && seconds < Self.waitingLimit
+    }
+}
+
+/// What the end of one session's transcript says.
+struct SessionReading {
+    var project: String?
+    var activity: String?
+    var phase = TurnPhase.stopped
+    var step: (current: Int, total: Int, text: String)?
+}
+
 struct AgentUsage: Sendable {
     let available: Bool             // data directory exists at all
     /// Already resolved for display: cache-read tokens are folded in or left
@@ -210,8 +260,13 @@ struct AgentUsage: Sendable {
     let activity: String?           // latest tool call / message summary
     /// Rate-limit windows, newest reading first. Empty when unavailable.
     let quotaWindows: [QuotaWindow]
-    let needsAttention: Bool        // turn finished / waiting for user — flash the column
-    let isWorking: Bool             // actively running a turn — slow breathing background
+    let needsAttention: Bool        // turn just finished — flash the card
+    let isWorking: Bool             // actively running a turn — breathing edge
+    /// The agent's last word was to the user, recently, and has had no
+    /// answer. Outlasts `needsAttention`, which is only the first ten seconds
+    /// of it: once the flash was over the card used to look exactly like one
+    /// that had been idle all day.
+    let isWaiting: Bool
     let stepCurrent: Int?           // active plan step (1-based); nil = no plan
     let stepTotal: Int?             // total plan steps
     let stepText: String?           // description of the active step
@@ -219,14 +274,31 @@ struct AgentUsage: Sendable {
     /// the panel can say so: the same label over numbers an order of magnitude
     /// apart is otherwise indistinguishable.
     let countsCachedTokens: Bool
+    /// Sessions of this agent, besides the one shown, that are working or
+    /// waiting right now — and how many of those are waiting.
+    let otherSessions: Int
+    let otherSessionsWaiting: Int
     var todayTotalTokens: UInt64 { todayInputTokens + todayOutputTokens }
+
+    /// How long an agent is quiet before the panel stops giving it the two
+    /// large cards. See `LayoutMode`.
+    static let dormantAfter = 1800
+
+    /// Nothing going on, and nothing has been for `dormantAfter`.
+    var isDormant: Bool {
+        guard available else { return true }
+        if isWorking || isWaiting || needsAttention { return false }
+        return (secondsSinceActive ?? .max) >= Self.dormantAfter
+    }
 
     init(available: Bool, todayInputTokens: UInt64, todayOutputTokens: UInt64,
          secondsSinceActive: Int?, project: String?, activity: String?,
          quotaWindows: [QuotaWindow] = [],
          needsAttention: Bool = false, isWorking: Bool = false,
+         isWaiting: Bool = false,
          stepCurrent: Int? = nil, stepTotal: Int? = nil, stepText: String? = nil,
-         countsCachedTokens: Bool = true) {
+         countsCachedTokens: Bool = true,
+         otherSessions: Int = 0, otherSessionsWaiting: Int = 0) {
         self.available = available
         self.todayInputTokens = todayInputTokens
         self.todayOutputTokens = todayOutputTokens
@@ -236,16 +308,30 @@ struct AgentUsage: Sendable {
         self.quotaWindows = quotaWindows.filter { !$0.isExpired }
         self.needsAttention = needsAttention
         self.isWorking = isWorking
+        self.isWaiting = isWaiting || needsAttention
         self.stepCurrent = stepCurrent
         self.stepTotal = stepTotal
         self.stepText = stepText
         self.countsCachedTokens = countsCachedTokens
+        self.otherSessions = max(otherSessions, 0)
+        self.otherSessionsWaiting = min(max(otherSessionsWaiting, 0), max(otherSessions, 0))
     }
 }
 
 struct AgentsSnapshot: Sendable {
     let claude: AgentUsage
     let codex: AgentUsage
+
+    /// Either agent's card is moving — its edge breathing while it works, or
+    /// the whole card blinking as it finishes. The one state worth a full
+    /// animation frame rate.
+    var isBusy: Bool {
+        claude.isWorking || claude.needsAttention
+            || codex.isWorking || codex.needsAttention
+    }
+
+    /// Neither agent has had anything going on for half an hour.
+    var isDormant: Bool { claude.isDormant && codex.isDormant }
 }
 
 // MARK: - Collector
@@ -256,12 +342,18 @@ final class AgentUsageCollector: @unchecked Sendable {
     private let home: String
 
     /// `home` is injectable so a test can lay out a fake `~/.codex/sessions`
-    /// tree; production reads the real one.
-    init(home: String = FileManager.default.homeDirectoryForCurrentUser.path) {
+    /// tree; production reads the real one. A test that lays out Claude
+    /// sessions passes no quota fetcher: the real one reads the keychain and
+    /// asks Anthropic.
+    init(
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        claudeQuota: ClaudeUsageFetcher? = ClaudeUsageFetcher()
+    ) {
         self.home = home
+        self.claudeQuota = claudeQuota
     }
 
-    private let claudeQuota = ClaudeUsageFetcher()
+    private let claudeQuota: ClaudeUsageFetcher?
 
     // Incremental state, reset on day rollover
     private var dayKey = ""
@@ -307,10 +399,45 @@ final class AgentUsageCollector: @unchecked Sendable {
     // Attention edge tracking — flash only for the first N seconds after the
     // waiting/done state appears, not for as long as it persists
     private let flashDuration: TimeInterval = 10
-    private var claudePrevAttention = false
-    private var claudeAttentionSince: Date?
-    private var codexPrevAttention = false
-    private var codexAttentionSince: Date?
+
+    /// What is remembered about an agent's sessions between two collections.
+    private struct SessionTracker {
+        /// The last reading of each session that could be live, good for as
+        /// long as the file has not changed. Without it every tick parsed
+        /// the last quarter-megabyte of the transcript again to learn what
+        /// it learned eight seconds earlier.
+        var readings: [String: (mtime: Date, size: UInt64, reading: SessionReading)] = [:]
+        /// When each session that is waiting was first seen to be.
+        var waitingSince: [String: Date] = [:]
+    }
+    private var claudeSessions = SessionTracker()
+    private var codexSessions = SessionTracker()
+    /// Whether a Codex rollout is a subagent's, by path. It is written in the
+    /// file's first line and never changes.
+    private var codexSubagent: [String: Bool] = [:]
+
+    /// A session modified this recently may still have a call out — the
+    /// longest any phase is believed for.
+    private static let liveWindow = TimeInterval(TurnPhase.toolRunning.workingLimit)
+    /// How many recent sessions per agent are looked at for one that is live.
+    private static let maxLiveSessions = 4
+
+    /// The last thing Claude said, when it was said further back than the
+    /// tail `claudeActivity` reads. `verifiedSize` is how far into the file
+    /// that answer is known to hold: nothing Claude said lies between the
+    /// message and that offset. A later look only has to read what has been
+    /// written since.
+    private struct ClaudeEarlierMessage {
+        let path: String
+        var verifiedSize: UInt64
+        var project: String?
+        var message: String?
+    }
+    private var claudeEarlierMessages: [String: ClaudeEarlierMessage] = [:]
+    private static let claudeTailBytes = 256 * 1024
+    /// How far back the first look goes. Tool results with screenshots in
+    /// them run past a megabyte a line, and a turn can hold several.
+    private static let claudeEarlierMessageBytes = 8 * 1024 * 1024
 
     // Last-known Codex quota (account-global), as read — NOT projected forward;
     // that happens per-tick in collectCodex via rolledForward(). The full
@@ -360,6 +487,7 @@ final class AgentUsageCollector: @unchecked Sendable {
         claudeScanOverflowed = false
         codexScanOverflowed = false
         codexOffsets = [:]; codexTokens = .init()
+        codexSubagent = [:]
     }
 
     // MARK: - Claude
@@ -377,6 +505,7 @@ final class AgentUsageCollector: @unchecked Sendable {
         /// the column isn't blank on a day with no runs yet.
         var latestPath: String?
         var latestMtime = Date.distantPast
+        var latestSize: UInt64 = 0
         /// More of today's files existed than the limit allowed.
         var overflowed = false
     }
@@ -411,6 +540,7 @@ final class AgentUsageCollector: @unchecked Sendable {
                 if mtime > result.latestMtime {
                     result.latestMtime = mtime
                     result.latestPath = url.path
+                    result.latestSize = UInt64(values.fileSize ?? 0)
                 }
 
                 guard mtime >= todayStart else { continue }
@@ -441,6 +571,129 @@ final class AgentUsageCollector: @unchecked Sendable {
         return result
     }
 
+    // MARK: - Which session a card shows
+    //
+    // There is one card per agent and there may be several sessions of it
+    // open. The card used to show whichever file was written last, so with
+    // two sessions it flipped between them every few seconds and a session
+    // that had finished and was waiting for an answer was hidden behind one
+    // that was still chattering.
+    //
+    // Now every session that could be live is read, and the card shows the
+    // one that most needs looking at: one waiting for you, else one working,
+    // else the most recent. The rest are counted.
+
+    /// How far back a session file may have last been written and still be
+    /// read: the start of today, for the token totals — or a little before
+    /// it, in the first half hour of the day, so that a session that went
+    /// quiet at 23:50 is still one of the live ones at 00:05. Its lines are
+    /// yesterday's and are not counted; each is dated.
+    private func scanStart(now: Date = Date()) -> Date {
+        min(Calendar.current.startOfDay(for: now),
+            now.addingTimeInterval(-Self.liveWindow))
+    }
+
+    private struct LiveSession {
+        let file: SessionFile
+        let reading: SessionReading
+        /// Seconds since the transcript was last written.
+        let quiet: Int
+
+        var working: Bool { reading.phase.isWorking(quietFor: quiet) }
+        var waiting: Bool { reading.phase.isWaiting(quietFor: quiet) }
+    }
+
+    private struct SessionPick {
+        var shown: LiveSession?
+        /// The shown session has only just started waiting.
+        var flashing = false
+        var others = 0
+        var othersWaiting = 0
+    }
+
+    /// The sessions worth reading, newest first: those written within
+    /// `liveWindow`, or failing any, the most recent one of all so that the
+    /// card is not blank on a day with no runs yet.
+    private func liveCandidates(
+        _ scan: ScannedSessions, now: Date,
+        accepting: (String) -> Bool = { _ in true }
+    ) -> [SessionFile] {
+        var list: [SessionFile] = []
+        for file in scan.files {
+            guard now.timeIntervalSince(file.mtime) < Self.liveWindow else { break }
+            guard accepting(file.path) else { continue }
+            list.append(file)
+            if list.count == Self.maxLiveSessions { break }
+        }
+        if !list.isEmpty { return list }
+        if let recent = scan.files.first(where: { accepting($0.path) }) {
+            return [recent]
+        }
+        if let path = scan.latestPath {
+            return [SessionFile(
+                path: path, mtime: scan.latestMtime, size: scan.latestSize)]
+        }
+        return []
+    }
+
+    private func pickSession(
+        among candidates: [SessionFile],
+        tracker: inout SessionTracker,
+        now: Date,
+        read: (String) -> SessionReading
+    ) -> SessionPick {
+        var readings: [String: (mtime: Date, size: UInt64, reading: SessionReading)] = [:]
+        var live: [LiveSession] = []
+        for file in candidates {
+            let reading: SessionReading
+            if let known = tracker.readings[file.path],
+               known.mtime == file.mtime, known.size == file.size
+            {
+                reading = known.reading
+            } else {
+                reading = read(file.path)
+            }
+            readings[file.path] = (file.mtime, file.size, reading)
+            live.append(LiveSession(
+                file: file, reading: reading,
+                quiet: max(0, Int(now.timeIntervalSince(file.mtime)))))
+        }
+        tracker.readings = readings
+
+        // A rising edge starts the ten-second flash; afterwards the session
+        // may go on waiting, but the card holds still.
+        var waitingSince: [String: Date] = [:]
+        for session in live where session.waiting {
+            waitingSince[session.file.path] =
+                tracker.waitingSince[session.file.path] ?? now
+        }
+        tracker.waitingSince = waitingSince
+
+        func rank(_ session: LiveSession) -> Int {
+            session.waiting ? 2 : (session.working ? 1 : 0)
+        }
+        var pick = SessionPick()
+        // `live` is newest first, and between equals the newer wins.
+        guard let shown = live.enumerated().max(by: { a, b in
+            rank(a.element) != rank(b.element)
+                ? rank(a.element) < rank(b.element)
+                : a.offset > b.offset
+        }) else { return pick }
+        pick.shown = shown.element
+        if shown.element.waiting, let since = waitingSince[shown.element.file.path] {
+            pick.flashing = now.timeIntervalSince(since) < flashDuration
+        }
+        for (offset, session) in live.enumerated() where offset != shown.offset {
+            if session.waiting {
+                pick.others += 1
+                pick.othersWaiting += 1
+            } else if session.working {
+                pick.others += 1
+            }
+        }
+        return pick
+    }
+
     private func collectClaude(countingCached: Bool) -> AgentUsage {
         let root = home + "/.claude/projects"
         guard fm.fileExists(atPath: root) else {
@@ -448,13 +701,10 @@ final class AgentUsageCollector: @unchecked Sendable {
                               secondsSinceActive: nil, project: nil, activity: nil)
         }
 
-        let todayStart = Calendar.current.startOfDay(for: Date())
         let projectDirs = ((try? fm.contentsOfDirectory(atPath: root)) ?? [])
             .map { root + "/" + $0 }
         let scan = scanSessions(
-            dirs: projectDirs, todayStart: todayStart, limit: Self.maxScannedFiles)
-        let latestPath = scan.latestPath
-        let latestMtime = scan.latestMtime
+            dirs: projectDirs, todayStart: scanStart(), limit: Self.maxScannedFiles)
 
         if scan.overflowed, !claudeScanOverflowed {
             claudeScanOverflowed = true
@@ -468,42 +718,48 @@ final class AgentUsageCollector: @unchecked Sendable {
             }
         }
 
-        var project: String?
-        var activity: String?
-        var secondsAgo: Int?
-        var attention = false
-        var working = false
-        var step: (current: Int, total: Int, text: String)?
-        if let path = latestPath {
-            let ago = max(0, Int(Date().timeIntervalSince(latestMtime)))
-            secondsAgo = ago
-            let rawWaiting: Bool
-            (project, activity, rawWaiting, step) = claudeActivity(path: path)
-            // Actively running = not waiting on the user AND the file just changed
-            working = !rawWaiting && ago < 90
-            attention = rawWaiting
-            // Only flash for recent events — stale sessions shouldn't blink all day
-            attention = attention && ago < 900
-            // Rising edge starts a 10s flash window; afterwards the state may
-            // persist (still waiting) but the flashing stops
-            if attention && !claudePrevAttention { claudeAttentionSince = Date() }
-            claudePrevAttention = attention
-            if attention, let since = claudeAttentionSince,
-               Date().timeIntervalSince(since) >= flashDuration {
-                attention = false
-            }
-        }
-        return AgentUsage(available: true,
-                          todayInputTokens: claudeTokens.input(
-                              countingCached: countingCached),
-                          todayOutputTokens: claudeTokens.output,
-                          secondsSinceActive: secondsAgo,
-                          project: project, activity: activity,
-                          quotaWindows: claudeQuota.windows(),
-                          needsAttention: attention, isWorking: working,
-                          stepCurrent: step?.current, stepTotal: step?.total,
-                          stepText: step?.text,
-                          countsCachedTokens: countingCached)
+        let now = Date()
+        let candidates = liveCandidates(scan, now: now)
+        let pick = pickSession(
+            among: candidates, tracker: &claudeSessions, now: now
+        ) { self.claudeActivity(path: $0) }
+        // The look further back is remembered per session, for the sessions
+        // still in the running.
+        let paths = Set(candidates.map(\.path))
+        claudeEarlierMessages = claudeEarlierMessages.filter { paths.contains($0.key) }
+
+        return usage(
+            from: pick, tokens: claudeTokens, countingCached: countingCached,
+            quotaWindows: claudeQuota?.windows() ?? [])
+    }
+
+    /// One card's worth of an agent: its token totals, and the session
+    /// `pick` settled on.
+    private func usage(
+        from pick: SessionPick,
+        tokens: AgentTokenSplit.Usage,
+        countingCached: Bool,
+        quotaWindows: [QuotaWindow]
+    ) -> AgentUsage {
+        let shown = pick.shown
+        let waiting = shown?.waiting ?? false
+        let step = shown?.reading.step
+        return AgentUsage(
+            available: true,
+            todayInputTokens: tokens.input(countingCached: countingCached),
+            todayOutputTokens: tokens.output,
+            secondsSinceActive: shown?.quiet,
+            project: shown?.reading.project,
+            activity: shown?.reading.activity,
+            quotaWindows: quotaWindows,
+            needsAttention: waiting && pick.flashing,
+            isWorking: shown?.working ?? false,
+            isWaiting: waiting,
+            stepCurrent: step?.current, stepTotal: step?.total,
+            stepText: step?.text,
+            countsCachedTokens: countingCached,
+            otherSessions: pick.others,
+            otherSessionsWaiting: pick.othersWaiting)
     }
 
     private func accumulateClaudeLine(_ line: String) {
@@ -531,20 +787,20 @@ final class AgentUsageCollector: @unchecked Sendable {
     /// From the tail of the most recent session: project, the last thing Claude SAID
     /// (its latest text block, markdown preserved — never tool calls), the flash state,
     /// and TodoWrite plan progress.
-    /// Attention heuristic: the LAST significant main-chain entry decides —
-    ///   assistant text-only  → turn ended, Claude is waiting for the user → true
-    ///   assistant tool_use   → still working → false
-    ///   user-typed message   → user already responded → false
-    private func claudeActivity(path: String)
-        -> (project: String?, activity: String?, attention: Bool,
-            step: (current: Int, total: Int, text: String)?) {
+    /// The phase is decided by the LAST significant main-chain entry —
+    ///   assistant text-only   → turn ended, Claude is waiting for the user
+    ///   assistant tool_use    → a call is out
+    ///   a tool result         → Claude is writing its next step
+    ///   a user-typed message  → the same: the user has answered
+    ///   "[Request interrupted" → the user stopped the turn
+    private func claudeActivity(path: String) -> SessionReading {
         var project: String?
         var message: String?
-        var attention = false
+        var phase = TurnPhase.stopped
         var stateDetermined = false
         var crossedUserTurn = false   // scanned past a real user message → older todos are stale
         var step: (Int, Int, String)?
-        for line in tailLines(path: path, maxBytes: 256 * 1024).reversed() {
+        for line in tailLines(path: path, maxBytes: Self.claudeTailBytes).reversed() {
             let isAssistant = line.contains("\"type\":\"assistant\"")
             let isUser = line.contains("\"type\":\"user\"")
             guard isAssistant || isUser, let obj = parseJSON(line) else { continue }
@@ -556,7 +812,10 @@ final class AgentUsageCollector: @unchecked Sendable {
                 // TodoWrite older than it belongs to a finished request → stale.
                 if isRealUserMessage(obj) { crossedUserTurn = true }
                 if !stateDetermined {
-                    attention = false
+                    // Esc leaves a user line saying so, and nothing after it:
+                    // read as a prompt it kept the card "working" on a turn
+                    // nobody was running.
+                    phase = Self.isInterruption(obj) ? .stopped : .generating
                     stateDetermined = true
                 }
                 continue
@@ -593,14 +852,92 @@ final class AgentUsageCollector: @unchecked Sendable {
                 }
             }
             if !stateDetermined {
-                attention = !sawToolUse   // text-only final message → your turn
+                // A text-only final message is the end of the turn: your turn.
+                phase = sawToolUse ? .toolRunning : .awaitingUser
                 stateDetermined = true
             }
             // Stop once the message + state are known and the step is either found
             // or can no longer appear (we've passed the current user turn)
             if message != nil && stateDetermined && (step != nil || crossedUserTurn) { break }
         }
-        return (project, message, attention, step)
+
+        // The tail can hold nothing Claude said: a long run of tool calls
+        // says nothing, and one tool result with an image in it is a line of
+        // a megabyte or more — four times the tail. The card then showed a
+        // session that was hard at work as an empty one. Look further back
+        // for the last words, once, and afterwards only through what is new.
+        if message == nil {
+            let earlier = claudeEarlierMessage(path: path)
+            message = earlier.message
+            if project == nil { project = earlier.project }
+        } else {
+            claudeEarlierMessages[path] = nil
+        }
+        return SessionReading(
+            project: project, activity: message, phase: phase,
+            step: step.map { (current: $0.0, total: $0.1, text: $0.2) })
+    }
+
+    /// The line Claude Code writes in the user's name when a turn is stopped
+    /// with Esc: "[Request interrupted by user]", or "… for tool use]".
+    static func isInterruption(_ obj: [String: Any]) -> Bool {
+        guard let message = obj["message"] as? [String: Any] else { return false }
+        let marker = "[Request interrupted by user"
+        if let text = message["content"] as? String {
+            return text.hasPrefix(marker)
+        }
+        guard let content = message["content"] as? [[String: Any]] else { return false }
+        return content.contains {
+            ($0["type"] as? String) == "text"
+                && (($0["text"] as? String) ?? "").hasPrefix(marker)
+        }
+    }
+
+    private func claudeEarlierMessage(path: String) -> (project: String?, message: String?) {
+        let size = ((try? FileManager.default.attributesOfItem(atPath: path))?[.size]
+            as? NSNumber)?.uint64Value ?? 0
+        var known = claudeEarlierMessages[path]
+        if size < (known?.verifiedSize ?? 0) { known = nil }
+
+        // Everything written since the last look is inside the tail that was
+        // just read and found silent: the answer stands.
+        let unread = size - (known?.verifiedSize ?? 0)
+        if known == nil || unread > UInt64(Self.claudeTailBytes / 2) {
+            var foundProject: String?
+            var foundMessage: String?
+            let window = known == nil
+                ? Self.claudeEarlierMessageBytes
+                : Int(min(unread, UInt64(Self.claudeEarlierMessageBytes)))
+                    + Self.claudeTailBytes
+            _ = newestMatchingLine(
+                path: path, maxBytes: window,
+                containing: "\"type\":\"assistant\""
+            ) { line in
+                guard let obj = parseJSON(line),
+                      obj["isSidechain"] as? Bool != true,
+                      obj["type"] as? String == "assistant",
+                      let msg = obj["message"] as? [String: Any],
+                      let content = msg["content"] as? [[String: Any]]
+                else { return false }
+                for block in content where block["type"] as? String == "text" {
+                    let text = cleanMultiline(block["text"] as? String ?? "")
+                    guard !text.isEmpty else { continue }
+                    foundMessage = text
+                    foundProject = (obj["cwd"] as? String)
+                        .map { ($0 as NSString).lastPathComponent }
+                    return true
+                }
+                return false
+            }
+            if foundMessage != nil || known == nil {
+                known = ClaudeEarlierMessage(
+                    path: path, verifiedSize: size,
+                    project: foundProject, message: foundMessage)
+            }
+        }
+        known?.verifiedSize = size
+        claudeEarlierMessages[path] = known
+        return (known?.project, known?.message)
     }
 
     /// A real user request, as opposed to a tool_result the harness feeds back mid-turn.
@@ -645,16 +982,13 @@ final class AgentUsageCollector: @unchecked Sendable {
         // days: today+yesterday for token counting (a session can span midnight),
         // plus older days only to locate the most recent session for the
         // activity/quota display when nothing has run today.
-        let todayStart = Calendar.current.startOfDay(for: Date())
         let dirs = codexSessionDirs(root: root, daysBack: 14)
 
         // Bounded the same way as Claude's. The fourteen-day window already caps
         // how many directories are visited, but not how many sessions a single
         // day may hold.
         let scan = scanSessions(
-            dirs: dirs, todayStart: todayStart, limit: Self.maxScannedFiles)
-        let latestPath = scan.latestPath
-        let latestMtime = scan.latestMtime
+            dirs: dirs, todayStart: scanStart(), limit: Self.maxScannedFiles)
 
         if scan.overflowed, !codexScanOverflowed {
             codexScanOverflowed = true
@@ -673,43 +1007,36 @@ final class AgentUsageCollector: @unchecked Sendable {
         // timestamp (throttled — it changes slowly).
         updateCodexQuota()
 
-        var project: String?
-        var activity: String?
-        var secondsAgo: Int?
+        // A subagent's rollout is not a session anyone is talking to. Its
+        // tokens are counted above; it is not what the card shows, and not
+        // one of the "other sessions" either — it used to take the card over
+        // from its parent every time one was spawned.
+        let now = Date()
+        let candidates = liveCandidates(scan, now: now) { !self.isCodexSubagent($0) }
+        let pick = pickSession(
+            among: candidates, tracker: &codexSessions, now: now
+        ) { path in
+            var reading = self.codexActivity(path: path)
+            reading.step = self.codexPlan(path: path)
+            return reading
+        }
+
         // Re-projected on every tick (not just when the cache changes) so the
         // 0%-and-counting-down display stays accurate as time passes between
         // Codex runs, not just at the moment the last reading was cached.
-        let quotaWindows = codexQuotaCache.map { $0.rolledForward() }
-        var attention = false
-        var working = false
-        var step: (current: Int, total: Int, text: String)?
-        if let path = latestPath {
-            let ago = max(0, Int(Date().timeIntervalSince(latestMtime)))
-            secondsAgo = ago
-            let rawWaiting: Bool
-            (project, activity, rawWaiting) = codexActivity(path: path)
-            step = codexPlan(path: path)
-            // Actively running = not waiting on the user AND the file just changed
-            working = !rawWaiting && ago < 90
-            attention = rawWaiting && ago < 900
-            if attention && !codexPrevAttention { codexAttentionSince = Date() }
-            codexPrevAttention = attention
-            if attention, let since = codexAttentionSince,
-               Date().timeIntervalSince(since) >= flashDuration {
-                attention = false
-            }
-        }
-        return AgentUsage(available: true,
-                          todayInputTokens: codexTokens.input(
-                              countingCached: countingCached),
-                          todayOutputTokens: codexTokens.output,
-                          secondsSinceActive: secondsAgo,
-                          project: project, activity: activity,
-                          quotaWindows: quotaWindows,
-                          needsAttention: attention, isWorking: working,
-                          stepCurrent: step?.current, stepTotal: step?.total,
-                          stepText: step?.text,
-                          countsCachedTokens: countingCached)
+        return usage(
+            from: pick, tokens: codexTokens, countingCached: countingCached,
+            quotaWindows: codexQuotaCache.map { $0.rolledForward() })
+    }
+
+    /// Codex names a rollout's origin in its first line: "cli", "vscode", or
+    /// `{"subagent": …}` for one it started itself.
+    private func isCodexSubagent(_ path: String) -> Bool {
+        if let known = codexSubagent[path] { return known }
+        let head = tailLines(path: path, maxBytes: 0, headBytes: 16 * 1024).first ?? ""
+        let answer = head.contains("\"source\":{\"subagent\"")
+        codexSubagent[path] = answer
+        return answer
     }
 
     /// Active `update_plan` → (currentStep, totalSteps, stepText), or nil.
@@ -897,10 +1224,11 @@ final class AgentUsageCollector: @unchecked Sendable {
         codexTokens += AgentTokenSplit.codex(last)
     }
 
-    /// (project, activity, needsAttention). Attention: the last significant event is
-    /// task_complete (done) or an approval request (waiting for the user); a newer
-    /// user message or a running tool call cancels it.
-    private func codexActivity(path: String) -> (String?, String?, Bool) {
+    /// The phase is decided by the last significant event: task_complete
+    /// (done) or an approval request is the user's turn; a call with no
+    /// output yet is a tool running; anything else mid-turn is Codex writing
+    /// its next step; turn_aborted is a turn the user stopped.
+    private func codexActivity(path: String) -> SessionReading {
         // cwd lives in the head session_meta line, but that line embeds the full
         // system prompt (tens of KB) so a JSON parse would need the whole line.
         // cwd appears before the prompt, so pull it by substring from a head chunk.
@@ -915,9 +1243,12 @@ final class AgentUsageCollector: @unchecked Sendable {
         // command after a prior task_complete correctly reads as "working", not "wait".
         // token_count is ignored for state: it fires after every response, including
         // the final one, and would mask the real last event.
+        let callTypes: Set<String> = [
+            "custom_tool_call", "function_call", "local_shell_call",
+        ]
         let workingTypes: Set<String> = [
-            "custom_tool_call", "custom_tool_call_output", "function_call",
-            "function_call_output", "agent_reasoning", "reasoning",
+            "custom_tool_call_output", "function_call_output",
+            "local_shell_call_output", "agent_reasoning", "reasoning",
             "task_started", "user_message",
         ]
         // Activity = the last thing Codex SAID (agent_message / task_complete text),
@@ -925,7 +1256,7 @@ final class AgentUsageCollector: @unchecked Sendable {
         // command-only stretch), fall back to the latest reasoning title.
         var message: String?
         var reasoning: String?
-        var attention = false
+        var phase = TurnPhase.stopped
         var stateDetermined = false
         for line in tailLines(path: path, maxBytes: 256 * 1024).reversed() {
             guard let obj = parseJSON(line),
@@ -935,10 +1266,17 @@ final class AgentUsageCollector: @unchecked Sendable {
 
             if !stateDetermined {
                 if type == "task_complete" || type.contains("approval_request") {
-                    attention = true; stateDetermined = true
+                    phase = .awaitingUser; stateDetermined = true
+                } else if type == "turn_aborted" {
+                    // Esc. Not a working signal and not a request: without
+                    // this the scan walked past it to the call that had been
+                    // cut off and reported that as still running.
+                    phase = .stopped; stateDetermined = true
+                } else if callTypes.contains(type) {
+                    phase = .toolRunning; stateDetermined = true
                 } else if workingTypes.contains(type)
                             || (type == "message" && payload["role"] as? String == "user") {
-                    attention = false; stateDetermined = true
+                    phase = .generating; stateDetermined = true
                 }
             }
 
@@ -963,8 +1301,8 @@ final class AgentUsageCollector: @unchecked Sendable {
 
             if message != nil && stateDetermined { break }
         }
-        let activity = message ?? reasoning
-        return (project, activity, attention)
+        return SessionReading(
+            project: project, activity: message ?? reasoning, phase: phase)
     }
 
     /// Pull a JSON string value by key via substring scan — cheaper than parsing,
@@ -1018,25 +1356,32 @@ final class AgentUsageCollector: @unchecked Sendable {
         let chunkSize = 512 * 1024
         var buffer = Data()
         var consumedOffset = offset
-        while let chunk = try? fh.read(upToCount: chunkSize),
-              !chunk.isEmpty
-        {
-            buffer.append(chunk)
-            var consumedInBuffer = 0
-            while let newline = buffer[consumedInBuffer...]
-                .firstIndex(of: UInt8(ascii: "\n"))
-            {
-                let bytes = buffer[consumedInBuffer..<newline]
-                if let line = String(data: Data(bytes), encoding: .utf8),
-                   line.contains(prefilter)
+        // One pool per block: a day's transcripts can run to hundreds of
+        // megabytes, and the blocks `read` hands back are autoreleased.
+        var more = true
+        while more {
+            more = autoreleasepool {
+                guard let chunk = try? fh.read(upToCount: chunkSize),
+                      !chunk.isEmpty
+                else { return false }
+                buffer.append(chunk)
+                var consumedInBuffer = 0
+                while let newline = buffer[consumedInBuffer...]
+                    .firstIndex(of: UInt8(ascii: "\n"))
                 {
-                    handler(line)
+                    let bytes = buffer[consumedInBuffer..<newline]
+                    if let line = String(data: Data(bytes), encoding: .utf8),
+                       line.contains(prefilter)
+                    {
+                        handler(line)
+                    }
+                    consumedInBuffer = newline + 1
                 }
-                consumedInBuffer = newline + 1
-            }
-            if consumedInBuffer > 0 {
-                buffer.removeSubrange(0..<consumedInBuffer)
-                consumedOffset += UInt64(consumedInBuffer)
+                if consumedInBuffer > 0 {
+                    buffer.removeSubrange(0..<consumedInBuffer)
+                    consumedOffset += UInt64(consumedInBuffer)
+                }
+                return true
             }
         }
         // Preserve an incomplete final line for the writer to finish.
@@ -1056,6 +1401,14 @@ final class AgentUsageCollector: @unchecked Sendable {
             let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
             try? fh.seek(toOffset: start)
             data = (try? fh.readToEnd()) ?? Data()
+        }
+        if headBytes > 0 {
+            // A head read stops at a byte count, which may fall inside a
+            // character. Decoded strictly that turned the whole line — the
+            // one with the session's directory in it — into nothing.
+            return data.split(separator: UInt8(ascii: "\n")).map {
+                String(decoding: $0, as: UTF8.self)
+            }
         }
         return data.split(separator: UInt8(ascii: "\n")).compactMap {
             String(data: Data($0), encoding: .utf8)

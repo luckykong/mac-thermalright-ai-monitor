@@ -25,6 +25,7 @@ enum CustomScriptTypography {
         let mode: CustomScriptFontMode
         let maxWidth: CGFloat
         let availableHeight: Int
+        let scale: CGFloat
     }
 
     /// This is the renderer's most expensive call by a wide margin: it walks up
@@ -40,20 +41,26 @@ enum CustomScriptTypography {
     private static let layouts = MemoCache<LayoutKey, CustomScriptTextLayout>(
         capacity: 32)
 
+    /// `scale` multiplies every size the mode may choose from. 1 on the
+    /// grid's card; more on the large card the output has in the clock
+    /// layout, where "large" should not mean the same 30 pt.
     static func layout(
         output: String,
         mode: CustomScriptFontMode,
         maxWidth: CGFloat,
-        availableHeight: Int
+        availableHeight: Int,
+        scale: CGFloat = 1
     ) -> CustomScriptTextLayout {
         layouts.value(
             for: LayoutKey(
                 output: output, mode: mode,
-                maxWidth: maxWidth, availableHeight: availableHeight)
+                maxWidth: maxWidth, availableHeight: availableHeight,
+                scale: scale)
         ) {
             computeLayout(
                 output: output, mode: mode,
-                maxWidth: maxWidth, availableHeight: availableHeight)
+                maxWidth: maxWidth, availableHeight: availableHeight,
+                scale: scale)
         }
     }
 
@@ -61,7 +68,8 @@ enum CustomScriptTypography {
         output: String,
         mode: CustomScriptFontMode,
         maxWidth: CGFloat,
-        availableHeight: Int
+        availableHeight: Int,
+        scale: CGFloat
     ) -> CustomScriptTextLayout {
         let normalized = output
             .replacingOccurrences(of: "\t", with: "    ")
@@ -69,21 +77,49 @@ enum CustomScriptTypography {
         let value = normalized.isEmpty ? "(no output)" : normalized
         let isSixDigitCode =
             value.range(of: #"^[0-9]{6}$"#, options: .regularExpression) != nil
-        let candidates = fontCandidates(mode: mode, isSixDigitCode: isSixDigitCode)
+        var candidates: [CGFloat] = []
+        for size in fontCandidates(mode: mode, isSixDigitCode: isSixDigitCode) {
+            let scaled = (size * scale).rounded()
+            if candidates.last != scaled { candidates.append(scaled) }
+        }
 
-        for size in candidates {
+        let sourceLineCount = value.split(
+            separator: "\n", omittingEmptySubsequences: false).count
+
+        for (index, size) in candidates.enumerated() {
             let font = Fonts.mono(size)
             let lineHeight = lineHeight(for: font)
             let maxLines = max(availableHeight / lineHeight, 1)
-            let wrapped = wrap(
+            var wrapped = wrap(
                 value,
                 font: font,
                 maxWidth: maxWidth,
                 maxLines: maxLines)
             guard !wrapped.truncated else { continue }
+            var chosen = (size: size, lineHeight: lineHeight)
+
+            // The largest size that fits may fit only by breaking a line —
+            // and it breaks wherever the width runs out, mid-word:
+            // "NO RAIN FOR 2 HOU" / "RS". If one of the next two sizes down
+            // keeps every line whole, that reads better than two points of
+            // type do.
+            if wrapped.lines.count > sourceLineCount {
+                for smaller in candidates.dropFirst(index + 1).prefix(2) {
+                    let smallerFont = Fonts.mono(smaller)
+                    let smallerLineHeight = self.lineHeight(for: smallerFont)
+                    let unbroken = wrap(
+                        value, font: smallerFont, maxWidth: maxWidth,
+                        maxLines: max(availableHeight / smallerLineHeight, 1))
+                    if !unbroken.truncated, unbroken.lines.count == sourceLineCount {
+                        wrapped = unbroken
+                        chosen = (smaller, smallerLineHeight)
+                        break
+                    }
+                }
+            }
             return makeLayout(
-                size: size,
-                lineHeight: lineHeight,
+                size: chosen.size,
+                lineHeight: chosen.lineHeight,
                 lines: wrapped.lines,
                 availableHeight: availableHeight,
                 centered: isSixDigitCode || wrapped.lines.count == 1,

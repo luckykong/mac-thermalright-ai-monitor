@@ -183,6 +183,13 @@ struct FanSnapshot: Sendable {
     let available: Bool
     let fans: [FanReading]
 
+    /// Whether any fan is actually turning. A MacBook Pro parks its fans at
+    /// 0 RPM most of the day; a parked fan is not animation and must not hold
+    /// the panel at an animation frame rate.
+    var isSpinning: Bool {
+        available && fans.contains { $0.currentRPM >= 1 }
+    }
+
     func displayReadings(limit: Int = 3) -> [FanReading] {
         Array(fans.prefix(max(limit, 0)))
     }
@@ -209,9 +216,163 @@ struct BatterySnapshot: Sendable {
     let isPresent: Bool
 }
 
+/// The process that used the most CPU between two looks.
+struct TopProcess: Sendable, Equatable {
+    let name: String
+    /// Percent of one core, the way Activity Monitor counts it: eight cores
+    /// flat out is 800.
+    let cpuPercent: Double
+    /// The CPU power the kernel puts down to it, in watts. nil where the
+    /// kernel keeps no count of a process's energy (Intel).
+    let watts: Double?
+}
+
 struct SystemSnapshot: Sendable {
     let uptimeSeconds: Int
     let processCount: Int
+    /// The volume the home directory is on: its size, and what Finder would
+    /// call available. nil when the volume would not say.
+    let diskTotalBytes: UInt64?
+    let diskFreeBytes: UInt64?
+    /// nil until there have been two looks to compare, or when nothing this
+    /// account owns used any CPU between them.
+    let topProcess: TopProcess?
+
+    init(
+        uptimeSeconds: Int, processCount: Int,
+        diskTotalBytes: UInt64? = nil, diskFreeBytes: UInt64? = nil,
+        topProcess: TopProcess? = nil
+    ) {
+        self.uptimeSeconds = uptimeSeconds
+        self.processCount = processCount
+        self.diskTotalBytes = diskTotalBytes
+        self.diskFreeBytes = diskFreeBytes
+        self.topProcess = topProcess
+    }
+
+    /// What is left of the disk, in percent.
+    var diskFreePercent: Double? {
+        guard let total = diskTotalBytes, let free = diskFreeBytes, total > 0
+        else { return nil }
+        return min(Double(free) / Double(total) * 100, 100)
+    }
+}
+
+// MARK: - Busiest process
+
+/// What one process had used by the time it was looked at.
+struct ProcessUsage: Equatable {
+    /// When it started, in Mach time. Tells a process from a later one that
+    /// was handed the same pid.
+    let startedAt: UInt64
+    let cpuSeconds: Double
+    let joules: Double
+}
+
+/// Finds the process that used the most CPU since it was last asked.
+///
+/// `proc_pid_rusage` is one system call a process and needs no privilege —
+/// for the processes of the account the app runs under. The kernel refuses
+/// it for anyone else's, which leaves out `WindowServer`, `kernel_task` and
+/// the system's daemons. `ps` and `top` can see those because they are
+/// installed setuid root; running one of them every few seconds would cost
+/// more than everything else this collector does.
+final class ProcessSampler {
+    private var previous: [pid_t: ProcessUsage] = [:]
+    private var previousAt: UInt64 = 0
+    private var pids = [pid_t](repeating: 0, count: 4096)
+    private let secondsPerTick: Double
+
+    init() {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        secondsPerTick = Double(timebase.numer) / Double(timebase.denom) / 1e9
+    }
+
+    func sample() -> TopProcess? {
+        let now = mach_absolute_time()
+        let current = readAll()
+        defer {
+            previous = current
+            previousAt = now
+        }
+        guard previousAt > 0, now > previousAt,
+              let busiest = Self.busiest(
+                  previous: previous, current: current,
+                  previousAt: previousAt,
+                  elapsed: Double(now - previousAt) * secondsPerTick)
+        else { return nil }
+        return TopProcess(
+            name: Self.name(of: busiest.pid),
+            cpuPercent: busiest.cpuPercent, watts: busiest.watts)
+    }
+
+    /// The process whose CPU time grew most between two readings `elapsed`
+    /// seconds apart, the first taken at `previousAt`.
+    static func busiest(
+        previous: [pid_t: ProcessUsage], current: [pid_t: ProcessUsage],
+        previousAt: UInt64, elapsed: Double
+    ) -> (pid: pid_t, cpuPercent: Double, watts: Double?)? {
+        guard elapsed > 0.05 else { return nil }
+        var best: (pid: pid_t, cpu: Double, joules: Double)?
+        for (pid, now) in current {
+            let cpu: Double
+            let joules: Double
+            if let before = previous[pid], before.startedAt == now.startedAt {
+                cpu = now.cpuSeconds - before.cpuSeconds
+                joules = now.joules - before.joules
+            } else if now.startedAt >= previousAt {
+                // Started since: all it has used, it used in this interval.
+                cpu = now.cpuSeconds
+                joules = now.joules
+            } else {
+                // Older than the last look and not in it — it has just come
+                // into view, by changing owner for one. What it used before
+                // is not this interval's.
+                continue
+            }
+            guard cpu > 0 else { continue }
+            // Dictionaries have no order: the lower pid wins a tie, so two
+            // readings of the same thing give the same answer.
+            if let best, cpu < best.cpu || (cpu == best.cpu && pid > best.pid) {
+                continue
+            }
+            best = (pid, cpu, joules)
+        }
+        guard let best else { return nil }
+        return (best.pid, best.cpu / elapsed * 100,
+                best.joules > 0 ? best.joules / elapsed : nil)
+    }
+
+    private func readAll() -> [pid_t: ProcessUsage] {
+        let capacity = Int32(pids.count * MemoryLayout<pid_t>.size)
+        let count = min(Int(proc_listallpids(&pids, capacity)), pids.count)
+        guard count > 0 else { return [:] }
+        var usage: [pid_t: ProcessUsage] = [:]
+        usage.reserveCapacity(previous.count + 16)
+        var info = rusage_info_v6()
+        for pid in pids[0..<count] where pid > 0 {
+            let failed = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                    proc_pid_rusage(pid, RUSAGE_INFO_V6, $0)
+                }
+            }
+            guard failed == 0 else { continue }
+            usage[pid] = ProcessUsage(
+                startedAt: info.ri_proc_start_abstime,
+                cpuSeconds: Double(info.ri_user_time + info.ri_system_time)
+                    * secondsPerTick,
+                joules: Double(info.ri_energy_nj) / 1e9)
+        }
+        return usage
+    }
+
+    static func name(of pid: pid_t) -> String {
+        var buffer = [CChar](repeating: 0, count: 128)
+        guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0
+        else { return "pid \(pid)" }
+        return String(cString: buffer)
+    }
 }
 
 // MARK: - Collector
@@ -412,6 +573,22 @@ final class SystemMetricsCollector: @unchecked Sendable {
 
     // MARK: - GPU (via ioreg)
 
+    /// "Apple M4 Pro" and the like; nil on an Intel Mac, whose brand string
+    /// names a CPU that is not its GPU.
+    static let appleChipName: String? = {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0,
+              size > 1
+        else { return nil }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0
+        else { return nil }
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        let name = String(decoding: bytes, as: UTF8.self)
+            .trimmingCharacters(in: .whitespaces)
+        return name.hasPrefix("Apple") ? name : nil
+    }()
+
     func collectGPU() -> GPUSnapshot {
         var result = GPUSnapshot(
             available: false, name: "GPU", cores: 0, deviceUtil: 0, rendererUtil: 0,
@@ -443,10 +620,14 @@ final class SystemMetricsCollector: @unchecked Sendable {
             let memUsed = (perfStats["In use system memory"] as? Int ?? 0) / (1024 * 1024)
             let memAlloc = (perfStats["Alloc system memory"] as? Int ?? 0) / (1024 * 1024)
 
+            // The registry stopped publishing `gpu_gen` / `gpu-core-count` on
+            // recent chips, and the fallback name was "GPU" — printed beside
+            // the card's own "GPU" title. On Apple Silicon the GPU is part of
+            // the SoC, so the chip's name is its name.
             let gen = dict["gpu_gen"] as? Int ?? 0
-            let name = (gen > 0 && cores > 0)
-                ? "Apple M-series (G\(gen), \(cores) cores)"
-                : "GPU"
+            let name = Self.appleChipName
+                ?? ((gen > 0 && cores > 0)
+                    ? "Apple M-series (G\(gen), \(cores) cores)" : "")
 
             result = GPUSnapshot(
                 available: true, name: name, cores: cores, deviceUtil: device,
@@ -528,7 +709,40 @@ final class SystemMetricsCollector: @unchecked Sendable {
         sysctl(&mib, 3, nil, &procSize, nil, 0)
         let count = procSize / MemoryLayout<kinfo_proc>.size
 
-        return SystemSnapshot(uptimeSeconds: uptime, processCount: count)
+        let disk = diskSpace()
+        return SystemSnapshot(
+            uptimeSeconds: uptime, processCount: count,
+            diskTotalBytes: disk?.total, diskFreeBytes: disk?.free,
+            topProcess: processSampler.sample())
+    }
+
+    private let processSampler = ProcessSampler()
+
+    /// Free space moves slowly and asking for it is not free — the figure
+    /// that matches Finder's has the system total up what it could purge —
+    /// so it is asked for once a minute however often the rest is collected.
+    private var diskReading: (total: UInt64, free: UInt64)?
+    private var diskReadAt = Date.distantPast
+
+    private func diskSpace() -> (total: UInt64, free: UInt64)? {
+        let now = Date()
+        if now.timeIntervalSince(diskReadAt) < 60, now >= diskReadAt {
+            return diskReading
+        }
+        diskReadAt = now
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        guard let values = try? home.resourceValues(forKeys: [
+                  .volumeTotalCapacityKey,
+                  .volumeAvailableCapacityForImportantUsageKey,
+              ]),
+              let total = values.volumeTotalCapacity, total > 0,
+              let free = values.volumeAvailableCapacityForImportantUsage
+        else {
+            diskReading = nil
+            return nil
+        }
+        diskReading = (UInt64(total), UInt64(max(free, 0)))
+        return diskReading
     }
 
     // MARK: - Network Traffic (sysctl — no subprocess, 64-bit counters)

@@ -65,13 +65,47 @@ struct SystemMetricsModelTests {
         }
     }
 
-    @Test("Network display changes band above 5 and 10 MB per second")
-    func networkRateBands() {
-        #expect(Color.networkRateBand(0) == .normal)
-        #expect(Color.networkRateBand(5_000_000) == .normal)
-        #expect(Color.networkRateBand(5_000_001) == .elevated)
-        #expect(Color.networkRateBand(10_000_000) == .elevated)
-        #expect(Color.networkRateBand(10_000_001) == .high)
+    /// The chart used to be scaled to the tallest bar in its own window, so
+    /// idle chatter filled it exactly as a download did.
+    @Test("The network chart's scale is fixed and logarithmic")
+    func networkBarScale() {
+        #expect(Draw.networkBarShare(0) == 0)
+        #expect(abs(Draw.networkBarShare(10_000) - 0.2) < 0.01)
+        #expect(abs(Draw.networkBarShare(1_000_000) - 0.6) < 0.01)
+        #expect(abs(Draw.networkBarShare(10_000_000) - 0.8) < 0.01)
+        #expect(Draw.networkBarShare(100_000_000) == 1)
+        #expect(Draw.networkBarShare(1_000_000_000) == 1)
+    }
+
+    @Test("Rates are written in three figures")
+    func rateFormat() {
+        #expect(Draw.formatBytesPerSec(0) == "0 B/s")
+        #expect(Draw.formatBytesPerSec(7_040) == "7.0 KB/s")
+        #expect(Draw.formatBytesPerSec(967_000) == "967 KB/s")
+        #expect(Draw.formatBytesPerSec(25_800_000) == "25.8 MB/s")
+        #expect(Draw.splitBytesPerSec(112_000_000) == ("112", "MB/s"))
+    }
+
+    /// Amber and red are for what needs looking at. They used to start at
+    /// half load, so something on the panel was always amber.
+    @Test("Colour is spent only on what needs attention")
+    func statusLevels() {
+        #expect(Color.level(forPercent: 79) == .normal)
+        #expect(Color.level(forPercent: 80) == .warning)
+        #expect(Color.level(forPercent: 95) == .critical)
+
+        #expect(Color.level(forTemperature: 90) == .normal)
+        #expect(Color.level(forTemperature: 91) == .warning)
+        #expect(Color.level(forTemperature: 101) == .critical)
+
+        #expect(Color.level(forPressure: 1) == .normal)
+        #expect(Color.level(forPressure: 2) == .warning)
+        #expect(Color.level(forPressure: 4) == .critical)
+
+        // A quota is the other way up: what matters is how little is left.
+        #expect(Color.level(forRemaining: 26) == .normal)
+        #expect(Color.level(forRemaining: 25) == .warning)
+        #expect(Color.level(forRemaining: 10) == .critical)
     }
 
     @Test("Fan percentage clamps and tolerates a missing maximum")

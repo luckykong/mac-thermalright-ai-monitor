@@ -72,6 +72,23 @@ enum LYProtocol {
             payload[i] = byte
         }
 
+        // Whoever held the panel last may have gone away between sending a
+        // frame and reading its acknowledgement — a crash, a kill, a quit that
+        // did not wait. The panel then sits with that reply in hand and takes
+        // nothing more until someone reads it: every write, this handshake
+        // included, times out, and only replugging the cable used to clear it.
+        // Reading whatever is waiting first costs a healthy panel 50 ms.
+        var stale = 0
+        while stale < 4, let reply = try? device.bulkRead(size: 512, timeout: 50),
+              !reply.isEmpty
+        {
+            stale += 1
+        }
+        if stale > 0 {
+            log("[LY] Discarded \(stale) unread repl\(stale == 1 ? "y" : "ies")"
+                + " left by the panel's previous owner")
+        }
+
         // Send handshake
         _ = try device.bulkWrite(payload, timeout: 1000)
         logVerbose("[LY] Handshake sent (2048 bytes)")
@@ -155,7 +172,33 @@ enum LYProtocol {
     }
 
     /// Send one JPEG frame using LY chunked bulk protocol.
-    static func sendFrame(device: USBDevice, jpegData: Data) throws {
+    ///
+    /// `writeSize` is how many bytes go into each bulk write. The default is
+    /// what the reference implementation uses and what every panel has been
+    /// run with; the parameter exists so `--benchmark --usb-chunk` can measure
+    /// larger writes on real hardware before anything depends on them. It must
+    /// be a multiple of the 512-byte chunk.
+    static func sendFrame(
+        device: USBDevice,
+        jpegData: Data,
+        writeSize batchSize: Int = usbWriteSize
+    ) throws {
+        try writeFrame(device: device, jpegData: jpegData, writeSize: batchSize)
+        try readAck(device: device)
+    }
+
+    /// The first half of `sendFrame`: put the frame on the wire without waiting
+    /// for the panel to acknowledge it. The panel answers on its own refresh
+    /// tick, so the benchmark times the two halves apart to tell how long the
+    /// transfer takes from how long the panel then holds the reply.
+    static func writeFrame(
+        device: USBDevice,
+        jpegData: Data,
+        writeSize batchSize: Int = usbWriteSize
+    ) throws {
+        precondition(
+            batchSize >= chunkSize && batchSize % chunkSize == 0,
+            "USB write size must be a whole number of 512-byte chunks")
         let pid = device.pid
         let chunkCmd: UInt8 = (pid == USBDeviceIdentity.ly) ? 0x01 : 0x02
 
@@ -229,8 +272,8 @@ enum LYProtocol {
         while pos < totalBytes {
             let remaining = totalBytes - pos
             let writeSize: Int
-            if remaining >= usbWriteSize {
-                writeSize = usbWriteSize
+            if remaining >= batchSize {
+                writeSize = batchSize
             } else {
                 writeSize = (pid == USBDeviceIdentity.ly) ? min(2048, remaining) : remaining
             }
@@ -242,8 +285,11 @@ enum LYProtocol {
             // any change to padMultiple would have silently truncated frames.
             pos += writeSize
         }
+    }
 
-        // Read ACK
+    /// The second half of `sendFrame`: block until the panel acknowledges the
+    /// frame `writeFrame` just sent.
+    static func readAck(device: USBDevice) throws {
         _ = try device.bulkRead(size: 512, timeout: 1000)
     }
 }

@@ -9,6 +9,11 @@
 //
 // This is the one and only place MacTR touches the network.
 //
+// The last answer is kept on disk, along with when the endpoint may next be
+// asked. Without that every launch asked again — the answer lived only in
+// memory — and a handful of launches inside a few minutes drew a 429, after
+// which the card had no quota on it for a quarter of an hour.
+//
 // It NEVER refreshes the token. The refresh token in the
 // "Claude Code-credentials" keychain item is shared with Claude Code itself,
 // and rotating it signs Claude Code out. When the access token expires the
@@ -38,68 +43,179 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
         ("seven_day", "7d"),
     ]
 
+    /// A reading older than this is not shown: the number would be passed
+    /// off as current when nothing has confirmed it for hours.
+    static let maxReadingAge: TimeInterval = 6 * 3600
+
+    /// What one attempt came back with: windows, or the reason there are none.
+    enum Outcome: Sendable {
+        case windows([QuotaWindow])
+        case unavailable(String)
+    }
+
+    /// `~/Library/Caches/com.beret21.MacTR/claude-usage.json`. Spelled out
+    /// rather than taken from the bundle identifier, so that the bare binary
+    /// (`--snapshot`, `--benchmark`) shares it with the app.
+    static var defaultCacheURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("com.beret21.MacTR", isDirectory: true)
+            .appendingPathComponent("claude-usage.json")
+    }
+
     private let queue = DispatchQueue(
         label: "com.beret21.MacTR.claude-usage", qos: .utility)
     private let lock = NSLock()
     private var cachedWindows: [QuotaWindow] = []
+    private var fetchedAt: Date?
     private var nextAttempt = Date.distantPast
     private var refreshing = false
+    private let cacheURL: URL?
+    private let source: @Sendable () -> Outcome
+
+    /// `cacheURL` and `source` are injectable so a test can run the cache
+    /// against a temporary file and a counted, canned answer.
+    init(
+        cacheURL: URL? = ClaudeUsageFetcher.defaultCacheURL,
+        source: @escaping @Sendable () -> Outcome = { ClaudeUsageFetcher.askAnthropic() }
+    ) {
+        self.cacheURL = cacheURL
+        self.source = source
+        loadCache()
+    }
     /// nil once a fetch has succeeded, the failure reason otherwise. Starts as
     /// a sentinel so the first outcome — success or failure — always logs.
     private var loggedState: String? = "(not attempted)"
 
     /// Returns immediately with whatever was last fetched, kicking off a
-    /// background refresh when due. Never blocks the metrics loop on I/O.
-    func windows() -> [QuotaWindow] {
+    /// background refresh when due. Never blocks the metrics loop on I/O —
+    /// unless `waitingForRefresh`, which is for tests.
+    func windows(waitingForRefresh: Bool = false) -> [QuotaWindow] {
         lock.lock()
         let due = !refreshing && Date() >= nextAttempt
         if due { refreshing = true }
-        let current = cachedWindows
         lock.unlock()
 
         if due {
-            queue.async { [weak self] in self?.refresh() }
+            if waitingForRefresh {
+                queue.sync { refresh() }
+            } else {
+                queue.async { [weak self] in self?.refresh() }
+            }
         }
-        return current.filter { !$0.isExpired }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let fetchedAt,
+              Date().timeIntervalSince(fetchedAt) < Self.maxReadingAge
+        else { return [] }
+        return cachedWindows.filter { !$0.isExpired }
     }
 
     // MARK: - Refresh
 
     private func refresh() {
-        var windows: [QuotaWindow] = []
-        var succeeded = false
+        let outcome = source()
+        let now = Date()
 
-        defer {
-            lock.lock()
-            refreshing = false
-            nextAttempt = Date().addingTimeInterval(
-                succeeded ? Self.refreshInterval : Self.retryInterval)
-            if succeeded { cachedWindows = windows }
-            lock.unlock()
+        lock.lock()
+        refreshing = false
+        switch outcome {
+        case .windows(let windows):
+            cachedWindows = windows
+            fetchedAt = now
+            nextAttempt = now.addingTimeInterval(Self.refreshInterval)
+        case .unavailable:
+            nextAttempt = now.addingTimeInterval(Self.retryInterval)
         }
+        let stored = Stored(
+            fetchedAt: fetchedAt, nextAttempt: nextAttempt,
+            windows: cachedWindows.map {
+                Stored.Window(
+                    label: $0.label, usedPercent: $0.usedPercent,
+                    resetsAt: $0.resetsAt)
+            })
+        lock.unlock()
+        saveCache(stored)
 
-        guard let credentials = Self.loadCredentials() else {
-            note("no Claude Code credentials in the keychain")
-            return
-        }
-        // Expired is normal, not an error: Claude Code renews it whenever it is
-        // next used, and refreshing it here would sign Claude Code out.
-        guard !credentials.isExpired else {
-            note("Claude Code access token is expired; waiting for it to renew")
-            return
-        }
-
-        switch Self.fetch(token: credentials.accessToken) {
-        case .success(let payload):
-            windows = Self.parse(payload)
-            succeeded = true
+        switch outcome {
+        case .windows(let windows):
             let summary = windows
                 .map { "\($0.label) \(Int($0.usedPercent.rounded()))%" }
                 .joined(separator: ", ")
             note(nil, detail: summary.isEmpty ? "no windows reported" : summary)
-        case .failure(let failure):
-            note(failure.reason)
+        case .unavailable(let reason):
+            note(reason)
         }
+    }
+
+    /// The live source: Claude Code's token from the keychain, then the
+    /// usage endpoint.
+    static func askAnthropic() -> Outcome {
+        guard let credentials = loadCredentials() else {
+            return .unavailable("no Claude Code credentials in the keychain")
+        }
+        // Expired is normal, not an error: Claude Code renews it whenever it is
+        // next used, and refreshing it here would sign Claude Code out.
+        guard !credentials.isExpired else {
+            return .unavailable(
+                "Claude Code access token is expired; waiting for it to renew")
+        }
+        switch fetch(token: credentials.accessToken) {
+        case .success(let payload):
+            return .windows(parse(payload))
+        case .failure(let failure):
+            return .unavailable(failure.reason)
+        }
+    }
+
+    // MARK: - Disk cache
+
+    private struct Stored: Codable {
+        struct Window: Codable {
+            let label: String
+            let usedPercent: Double
+            let resetsAt: Date?
+        }
+        var fetchedAt: Date?
+        var nextAttempt: Date
+        var windows: [Window]
+    }
+
+    private func loadCache() {
+        guard let cacheURL,
+              let data = try? Data(contentsOf: cacheURL),
+              let stored = try? JSONDecoder().decode(Stored.self, from: data)
+        else { return }
+        let now = Date()
+        // A reading from the future is a clock that has been set back since;
+        // nothing in the file can be trusted to be in order then.
+        if let fetchedAt = stored.fetchedAt, fetchedAt > now.addingTimeInterval(60) {
+            return
+        }
+        cachedWindows = stored.windows.map {
+            QuotaWindow(
+                label: $0.label, usedPercent: $0.usedPercent, resetsAt: $0.resetsAt)
+        }
+        fetchedAt = stored.fetchedAt
+        // Honour the wait the last run was under, but never a longer one
+        // than this class would have set.
+        nextAttempt = min(stored.nextAttempt, now.addingTimeInterval(Self.retryInterval))
+        if fetchedAt != nil {
+            let summary = cachedWindows
+                .filter { !$0.isExpired }
+                .map { "\($0.label) \(Int($0.usedPercent.rounded()))%" }
+                .joined(separator: ", ")
+            log("[Agents] Claude usage (from the last run): "
+                + (summary.isEmpty ? "nothing current" : summary))
+        }
+    }
+
+    private func saveCache(_ stored: Stored) {
+        guard let cacheURL, let data = try? JSONEncoder().encode(stored) else { return }
+        try? FileManager.default.createDirectory(
+            at: cacheURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try? data.write(to: cacheURL, options: .atomic)
     }
 
     /// Logs only on a change of state, so a persistent problem does not repeat

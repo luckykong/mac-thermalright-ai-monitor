@@ -4,8 +4,10 @@ import Testing
 
 @Suite("Custom script adaptive typography")
 struct CustomScriptTypographyTests {
-    private let cardWidth: CGFloat = 252
-    private let cardHeight = 207
+    // The card's text box: 266 wide less its padding, and what is left of
+    // 246 under the title.
+    private let cardWidth: CGFloat = 234
+    private let cardHeight = 184
 
     @Test("Short weather output grows and remains complete")
     func weatherCard() {
@@ -26,6 +28,28 @@ struct CustomScriptTypographyTests {
         #expect(!layout.truncated)
         #expect(layout.lines.count == 5)
         #expect(layout.topInset > 0)
+    }
+
+    /// Lines break wherever the width runs out, mid-word. The largest size
+    /// that fits used to win even when it fitted only by breaking one.
+    @Test("A size that keeps every line whole beats one two steps larger")
+    func wholeLinesArePreferred() {
+        let output = """
+            GUANGZHOU · 02:20
+            NO RAIN FOR 2 HOURS
+            NOW 0  PEAK 0
+            2H TOTAL 0 mm
+            """
+        let layout = CustomScriptTypography.layout(
+            output: output,
+            mode: .automatic,
+            maxWidth: cardWidth,
+            availableHeight: cardHeight)
+
+        #expect(layout.lines.count == 4)
+        #expect(layout.lines.contains("NO RAIN FOR 2 HOURS"))
+        #expect(!layout.truncated)
+        #expect(layout.fontSize >= 18, "but not at any price")
     }
 
     @Test("Six-digit codes become large and centered")

@@ -97,31 +97,91 @@ struct MacTREntry {
         }
 
         // Snapshot mode: render one frame and save as PNG
-        // Usage: --snapshot path.png [--cores N] [--redact-agents]
-        //                            [--no-cached-tokens]
+        // Usage: --snapshot path.png [--cores N] [--scene busy|idle|alarm]
+        //                            [--seconds] [--processes] [--no-ambient]
+        //                            [--redact-agents] [--no-cached-tokens]
+        //                            [--use-preferences] [--warmup SECONDS]
+        //                            [--brightness LEVEL]
         if CommandLine.arguments.contains("--snapshot") {
             let renderer = MonitorRenderer()
-            renderer.configure(
-                performanceMode: .balanced,
-                customScript: .disabled,
-                language: parseLanguage(CommandLine.arguments),
-                countCachedTokens: !CommandLine.arguments
-                    .contains("--no-cached-tokens"))
+            // --use-preferences draws with the settings the installed app
+            // runs with — language, the custom card and its type size, token
+            // accounting — so the picture is the one on the panel rather than
+            // the documentation's. The bare SwiftPM binary has no bundle to
+            // find them by, hence the explicit domain; inside the bundle that
+            // domain is already the standard one, and asking for it by name
+            // returns nil.
+            if CommandLine.arguments.contains("--use-preferences") {
+                MainActor.assumeIsolated {
+                    let saved = AppPreferences(
+                        defaults: UserDefaults(suiteName: "com.beret21.MacTR") ?? .standard)
+                    renderer.configure(
+                        performanceMode: saved.performanceMode,
+                        customScript: saved.customScriptConfiguration,
+                        language: saved.language,
+                        customScriptFontMode: saved.customScriptFontMode,
+                        countCachedTokens: saved.countCachedTokens,
+                        displayOptions: saved.displayOptions)
+                }
+            } else {
+                renderer.configure(
+                    performanceMode: .balanced,
+                    customScript: .disabled,
+                    language: parseLanguage(CommandLine.arguments),
+                    countCachedTokens: !CommandLine.arguments
+                        .contains("--no-cached-tokens"),
+                    displayOptions: DisplayOptions(
+                        showSeconds: CommandLine.arguments.contains("--seconds"),
+                        showProcessCount: CommandLine.arguments.contains("--processes"),
+                        ambientWhenIdle: !CommandLine.arguments.contains("--no-ambient")))
+            }
             let simCores = parseFlag(CommandLine.arguments, flag: "--cores")
             renderer.redactAgentDetails =
                 CommandLine.arguments.contains("--redact-agents")
 
-            // Prime metrics collection (required for real data render)
-            renderer.startMetrics()
-            Thread.sleep(forTimeInterval: 0.5)
-            for _ in 0..<30 { _ = renderer.render(); Thread.sleep(forTimeInterval: 0.1) }
-
-            let image: CGImage?
+            var image: CGImage?
             if let cores = simCores {
-                log("[Snapshot] Simulating \(cores) cores")
-                image = renderer.renderSimulated(coreCount: cores)
+                // The showcase is made up from start to finish, so it starts
+                // no collection at all. It used to start all of it and throw
+                // the result away — which, among other things, asked
+                // Anthropic for the account's quota on every documentation
+                // render, often enough in a row to get the running app rate
+                // limited.
+                // --scene picks which made-up state it is in: the
+                // documentation's, both agents idle, or everything alarming.
+                let scene = parseString(CommandLine.arguments, flag: "--scene")
+                    .flatMap(DemoScene.init(rawValue:)) ?? .busy
+                log("[Snapshot] Simulating \(cores) cores, scene \(scene.rawValue)")
+                image = renderer.renderSimulated(coreCount: cores, scene: scene)
             } else {
+                // Prime metrics collection (required for real data render).
+                // Three seconds is enough for the numbers; the network card's
+                // history spans thirty, so a picture of what a running panel
+                // shows needs --warmup 35 or so.
+                renderer.startMetrics()
+                Thread.sleep(forTimeInterval: 0.5)
+                let warmup = parseFlag(CommandLine.arguments, flag: "--warmup") ?? 3
+                for _ in 0..<(max(1, warmup) * 10) {
+                    _ = renderer.render()
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                // A custom card's first run can take longer than that — a
+                // script that asks the network, say. Give it a while.
+                var waited = 0
+                while renderer.customScriptSnapshot().state == .running, waited < 200 {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    waited += 1
+                }
                 image = renderer.render()
+            }
+
+            // --brightness N: the picture as it is sent to the panel at that
+            // level, rather than as it is drawn. The two differ a good deal
+            // above level 1, and the panel is the one that gets looked at.
+            if let level = parseFlag(CommandLine.arguments, flag: "--brightness"),
+               let drawn = image
+            {
+                image = JPEGEncoder.brightened(drawn, level: level)
             }
 
             if let image {
@@ -394,9 +454,21 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var simplifiedChineseItem: NSMenuItem!
     private var englishItem: NSMenuItem!
     private var updateTimer: Timer?
+    private var terminationSignal: DispatchSourceSignal?
     private var notificationTokens: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // `kill`, and anything else that ends the app with SIGTERM, should
+        // leave the way Quit does. The default action stops the process
+        // wherever it happens to be, and more often than not that is partway
+        // through sending a frame.
+        signal(SIGTERM, SIG_IGN)
+        let terminationSignal = DispatchSource.makeSignalSource(
+            signal: SIGTERM, queue: .main)
+        terminationSignal.setEventHandler { NSApp.terminate(nil) }
+        terminationSignal.resume()
+        self.terminationSignal = terminationSignal
+
         log("[*] MacTR starting...")
 
         // Create status bar item — this NEVER gets removed
@@ -1207,45 +1279,144 @@ private func runBenchmark() {
     // engine does in AppState, so both paths land the same way up.
     let rotate = args.contains("--rotate")
 
-    print("[Bench] Frame-rate benchmark — \(frames) frames")
-    let device = USBDevice()
-    do { try device.open() } catch {
-        print("[Bench][ERROR] open failed: \(error) — is MacTR still running and holding the device?")
-        return
-    }
-    defer { device.close() }
+    // --offline times render + encode alone, so the host-side cost of a frame
+    // can be measured while the running app still owns the panel.
+    let offline = args.contains("--offline")
+    // --quality 80 caps JPEG quality (percent); --usb-chunk N sets the bulk
+    // write size in bytes; --fps F paces the loop instead of running flat out,
+    // and reports how evenly the frames actually went out.
+    let usbChunk = parseFlag(args, flag: "--usb-chunk")
+    let pacedFPS = parseFlag(args, flag: "--fps")
+    // --pipeline sends the way the app's frame loop does: on the transmitter's
+    // thread while the next frame is drawn, timed by the panel's replies and
+    // at the motion quality when --fps asks for the panel's ceiling. Without
+    // it each frame is drawn, encoded and sent in turn.
+    let pipeline = args.contains("--pipeline")
+    let interval = pacedFPS.map { 1 / Double(max($0, 1)) }
+    let panelPaced = pipeline && interval.map(MotionTiming.isPanelPaced) == true
+    let quality = parseFlag(args, flag: "--quality").map { Double($0) / 100 }
+        ?? (panelPaced ? JPEGEncoder.motionQuality : JPEGEncoder.stillQuality)
+    // --repeat-frame sends the first frame over and over, so the host spends
+    // nothing between sends and the panel's own cadence is all that is left;
+    // --gap-us N then waits N microseconds after each reply before the next
+    // send, to find where in its refresh the panel stops accepting a frame.
+    let repeatFrame = args.contains("--repeat-frame")
+    let gapSeconds = Double(parseFlag(args, flag: "--gap-us") ?? 0) / 1_000_000
 
-    let info: DeviceInfo
-    do { info = try LYProtocol.handshake(device: device) }
-    catch { print("[Bench][ERROR] handshake failed: \(error)"); return }
-    let rotate180 = info.needsRotation != rotate
+    print("[Bench] Frame-rate benchmark — \(frames) frames\(offline ? " (offline, no USB)" : "")")
+    let device = USBDevice()
+    let rotate180: Bool
+    if offline {
+        // Every known panel profile reports needsRotation = true.
+        rotate180 = !rotate
+    } else {
+        do { try device.open() } catch {
+            print("[Bench][ERROR] open failed: \(error) — is MacTR still running and holding the device?")
+            return
+        }
+        let info: DeviceInfo
+        do { info = try LYProtocol.handshake(device: device) }
+        catch { print("[Bench][ERROR] handshake failed: \(error)"); device.close(); return }
+        rotate180 = info.needsRotation != rotate
+    }
+    defer { if !offline { device.close() } }
 
     let renderer = MonitorRenderer()
-    renderer.startMetrics()
-    Thread.sleep(forTimeInterval: 1.0)  // prime metrics so render() returns frames
+    if args.contains("--demo-data") {
+        // Showcase data keeps both agents working, so every frame is an
+        // animation frame — the load the engine sees at its film cadence.
+        renderer.demoMode = true
+    } else {
+        renderer.startMetrics()
+        Thread.sleep(forTimeInterval: 1.0)  // prime metrics so render() returns frames
+    }
 
-    func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }  // ms
+    @Sendable func now() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000  // ms
+    }
+    // Written where the frame is sent — the transmitter's thread with
+    // --pipeline — and read only once that has drained.
+    final class SendTimings: @unchecked Sendable {
+        var writeMs = [Double](), ackMs = [Double](), ackTimes = [Double]()
+    }
+    let timings = SendTimings()
+    let transmit: @Sendable (Data) throws -> Void = { jpeg in
+        let w0 = now()
+        if let usbChunk {
+            try LYProtocol.writeFrame(device: device, jpegData: jpeg, writeSize: usbChunk)
+        } else {
+            try LYProtocol.writeFrame(device: device, jpegData: jpeg)
+        }
+        let w1 = now()
+        try LYProtocol.readAck(device: device)
+        let w2 = now()
+        timings.writeMs.append(w1 - w0)
+        timings.ackMs.append(w2 - w1)
+        timings.ackTimes.append(w2)
+    }
+    let transmitter = FrameTransmitter(transmit: transmit)
+    let sleeper = PreciseSleeper()
+    func send(_ jpeg: Data, startedAt: Double) throws {
+        guard !offline else { return }
+        guard pipeline else { return try transmit(jpeg) }
+        if let lead = interval.flatMap(MotionTiming.sendLead) {
+            sleeper.sleep(lead - (now() - startedAt) / 1000)
+        }
+        try transmitter.send(jpeg)
+        if !panelPaced { try transmitter.drain() }
+    }
+    // The same incremental path the app's frame loop takes, unless
+    // --whole-frame asks for the one-shot encoder the CLI modes use.
+    let wholeFrame = args.contains("--whole-frame")
+    let frameEncoder = PanelFrameEncoder()
+    var wholeFrameImage: CGImage?
+    func render() -> Bool {
+        if wholeFrame {
+            wholeFrameImage = renderer.render()
+            return wholeFrameImage != nil
+        }
+        return renderer.renderFrame { frame in
+            frameEncoder.absorb(frame, brightness: brightness, rotate180: rotate180)
+        } == true
+    }
+    func encode() -> Data? {
+        if wholeFrame {
+            return wholeFrameImage.flatMap {
+                JPEGEncoder.encode(
+                    $0, brightness: brightness, rotate180: rotate180,
+                    maxQuality: quality)
+            }
+        }
+        return frameEncoder.jpeg(maxQuality: quality)
+    }
 
     // Warm up: first render + JPEG/rotation contexts allocate; discard 5 frames
     for _ in 0..<5 {
-        if let img = renderer.render(),
-           let j = JPEGEncoder.encode(img, brightness: brightness, rotate180: rotate180) {
-            try? LYProtocol.sendFrame(device: device, jpegData: j)
-        }
+        if render(), let j = encode() { try? send(j, startedAt: now()) }
     }
+    try? transmitter.drain()
 
+    timings.writeMs.removeAll()
+    timings.ackMs.removeAll()
+    timings.ackTimes.removeAll()
     var renderMs = [Double](), encodeMs = [Double](), sendMs = [Double]()
     var jpegBytes = [Int]()
+    var startTimes = [Double]()
     var sent = 0
+    var pacer = FramePacer()
     let t0 = now()
 
+    var repeated: Data?
     for _ in 0..<frames {
+        if gapSeconds > 0 { Thread.sleep(forTimeInterval: gapSeconds) }
         let r0 = now()
-        guard let image = renderer.render() else { continue }
+        let wall = Date().timeIntervalSince1970
+        guard repeated != nil || render() else { continue }
         let r1 = now()
-        guard let jpeg = JPEGEncoder.encode(image, brightness: brightness, rotate180: rotate180) else { continue }
+        guard let jpeg = repeated ?? encode() else { continue }
+        if repeatFrame { repeated = jpeg }
         let r2 = now()
-        do { try LYProtocol.sendFrame(device: device, jpegData: jpeg) }
+        do { try send(jpeg, startedAt: r0) }
         catch { print("[Bench][ERROR] send failed at frame \(sent): \(error)"); break }
         let r3 = now()
 
@@ -1253,11 +1424,27 @@ private func runBenchmark() {
         encodeMs.append(r2 - r1)
         sendMs.append(r3 - r2)
         jpegBytes.append(jpeg.count)
+        startTimes.append(r0)
         sent += 1
+
+        if let interval {
+            let delay = pacer.delay(
+                interval: pipeline ? MotionTiming.timerInterval(for: interval) : interval,
+                frameStart: r0 / 1000,
+                frameStartWall: wall, now: now() / 1000)
+            if pipeline, interval < FramePacer.alignThreshold {
+                sleeper.sleep(delay)
+            } else if delay > 0 {
+                Thread.sleep(forTimeInterval: delay)
+            }
+        }
     }
+    do { try transmitter.drain() }
+    catch { print("[Bench][ERROR] send failed: \(error)") }
 
     let elapsed = (now() - t0) / 1000  // seconds
     renderer.stopMetrics()
+    let writeMs = timings.writeMs, ackMs = timings.ackMs, ackTimes = timings.ackTimes
 
     guard sent > 0 else { print("[Bench] No frames sent"); return }
     func avg(_ a: [Double]) -> Double { a.reduce(0, +) / Double(a.count) }
@@ -1266,13 +1453,46 @@ private func runBenchmark() {
     }
     let perFrame = avg(renderMs) + avg(encodeMs) + avg(sendMs)
     let avgKB = jpegBytes.reduce(0, +) / jpegBytes.count / 1024
+    let pacing = (pacedFPS.map { "paced at \($0) fps" } ?? "back-to-back, no delay")
+        + (pipeline ? ", pipelined" : "")
 
     print("========== Benchmark Result ==========")
-    print(String(format: "Sent %d frames in %.2fs → %.1f fps (back-to-back, no delay)", sent, elapsed, Double(sent) / elapsed))
+    print(String(format: "Sent %d frames in %.2fs → %.1f fps (%@)", sent, elapsed, Double(sent) / elapsed, pacing))
     print(String(format: "Per-frame avg: %.1f ms  → theoretical max %.1f fps", perFrame, 1000 / perFrame))
     print(String(format: "  render  : avg %.1f ms  p95 %.1f ms", avg(renderMs), pctl(renderMs, 0.95)))
     print(String(format: "  encode  : avg %.1f ms  p95 %.1f ms", avg(encodeMs), pctl(encodeMs, 0.95)))
-    print(String(format: "  USB send: avg %.1f ms  p95 %.1f ms  (%d KB/frame avg)", avg(sendMs), pctl(sendMs, 0.95), avgKB))
+    // Pipelined, what the loop waits for is the frame before this one.
+    print(String(format: "  %@: avg %.1f ms  p95 %.1f ms  (%d KB/frame avg)",
+                 pipeline ? "USB wait" : "USB send", avg(sendMs), pctl(sendMs, 0.95), avgKB))
+    if !writeMs.isEmpty {
+        // The panel answers on its own refresh tick: the wait for the reply is
+        // slack, the write is the part that scales with the frame's size.
+        print(String(format: "    write : avg %.1f ms  p5 %.1f ms  p95 %.1f ms", avg(writeMs), pctl(writeMs, 0.05), pctl(writeMs, 0.95)))
+        print(String(format: "    ack   : avg %.1f ms  p5 %.1f ms  p95 %.1f ms", avg(ackMs), pctl(ackMs, 0.05), pctl(ackMs, 0.95)))
+        // The replies arrive on the panel's refresh ticks, so the gaps between
+        // them say how many refreshes each frame stayed up: the cadence the
+        // eye actually gets, as opposed to the one the host aimed for.
+        let holds = zip(ackTimes.dropFirst(), ackTimes).map { $0 - $1 }
+        if !holds.isEmpty {
+            let refresh = 1000 / MotionTiming.panelRefreshHz
+            var held = [Int: Int]()
+            for hold in holds { held[Int((hold / refresh).rounded()), default: 0] += 1 }
+            let summary = held.sorted { $0.key < $1.key }
+                .map { "\($0.key)× \($0.value)" }.joined(separator: "  ")
+            let offTick = holds.map { hold -> Double in
+                abs(hold - (hold / refresh).rounded() * refresh)
+            }
+            print("    refreshes per frame: \(summary)")
+            print(String(format: "    reply off the %.1f ms grid: avg %.2f ms  max %.2f ms",
+                         refresh, avg(offTick), offTick.max() ?? 0))
+        }
+    }
+    if pacedFPS != nil, startTimes.count > 2 {
+        // How evenly the frames left, which is what the eye judges.
+        let gaps = zip(startTimes.dropFirst(), startTimes).map { $0 - $1 }
+        print(String(format: "  interval: avg %.1f ms  p5 %.1f ms  p95 %.1f ms  max %.1f ms",
+                     avg(gaps), pctl(gaps, 0.05), pctl(gaps, 0.95), gaps.max() ?? 0))
+    }
     print("======================================")
 }
 
@@ -1465,6 +1685,11 @@ private func cliFrameLoop(device: USBDevice, staticJPEG: Data) {
 private func parseFlag(_ args: [String], flag: String) -> Int? {
     guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
     return Int(args[idx + 1])
+}
+
+private func parseString(_ args: [String], flag: String) -> String? {
+    guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+    return args[idx + 1]
 }
 
 private func parseLanguage(_ args: [String]) -> AppLanguage {

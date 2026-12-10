@@ -14,12 +14,17 @@
 // memory — and a handful of launches inside a few minutes drew a 429, after
 // which the card had no quota on it for a quarter of an hour.
 //
+// What is kept belongs to an account. The file records whose it is, and a
+// reading — and the wait that goes with it — is dropped the moment someone
+// else is found to be signed in, at launch or while running.
+//
 // It NEVER refreshes the token. The refresh token in the
 // "Claude Code-credentials" keychain item is shared with Claude Code itself,
 // and rotating it signs Claude Code out. When the access token expires the
 // quota simply disappears from the dashboard until Claude Code renews it in
 // the course of normal use — which it does on its own.
 
+import CryptoKit
 import Foundation
 
 final class ClaudeUsageFetcher: @unchecked Sendable {
@@ -68,17 +73,32 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
     private var cachedWindows: [QuotaWindow] = []
     private var fetchedAt: Date?
     private var nextAttempt = Date.distantPast
+    /// Who was signed in at the last look. The reading, and the wait in
+    /// `nextAttempt`, are that account's and nobody else's.
+    private var lastAccount: String?
+    /// When to look at who is signed in again. Never later than the next
+    /// attempt would be after a success, so that a refusal's longer wait
+    /// does not also put off noticing that the account has changed.
+    private var nextAccountCheck = Date.distantPast
     private var refreshing = false
     private let cacheURL: URL?
+    private let account: @Sendable () -> String?
+    private let clock: @Sendable () -> Date
     private let source: @Sendable () -> Outcome
 
-    /// `cacheURL` and `source` are injectable so a test can run the cache
-    /// against a temporary file and a counted, canned answer.
+    /// Everything outside the class is injectable, so that a test can run it
+    /// against a temporary file, a clock it moves by hand, a named account
+    /// and a counted, canned answer. `source` is last, and `account` next to
+    /// it, so that a trailing closure after `account:` is the source.
     init(
         cacheURL: URL? = ClaudeUsageFetcher.defaultCacheURL,
+        clock: @escaping @Sendable () -> Date = { Date() },
+        account: @escaping @Sendable () -> String? = { ClaudeUsageFetcher.signedInAccount() },
         source: @escaping @Sendable () -> Outcome = { ClaudeUsageFetcher.askAnthropic() }
     ) {
         self.cacheURL = cacheURL
+        self.account = account
+        self.clock = clock
         self.source = source
         loadCache()
     }
@@ -90,8 +110,9 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
     /// background refresh when due. Never blocks the metrics loop on I/O —
     /// unless `waitingForRefresh`, which is for tests.
     func windows(waitingForRefresh: Bool = false) -> [QuotaWindow] {
+        let now = clock()
         lock.lock()
-        let due = !refreshing && Date() >= nextAttempt
+        let due = !refreshing && (now >= nextAttempt || now >= nextAccountCheck)
         if due { refreshing = true }
         lock.unlock()
 
@@ -106,7 +127,7 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let fetchedAt,
-              Date().timeIntervalSince(fetchedAt) < Self.maxReadingAge
+              clock().timeIntervalSince(fetchedAt) < Self.maxReadingAge
         else { return [] }
         return cachedWindows.filter { !$0.isExpired }
     }
@@ -114,21 +135,42 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
     // MARK: - Refresh
 
     private func refresh() {
+        // Who is signed in comes first. If it is no longer whoever the
+        // reading was fetched for, the reading goes before anything else
+        // happens — the attempt below may well fail, and a failure keeps
+        // what is there.
+        let signedIn = account()
+        let now = clock()
+
+        lock.lock()
+        let changed = adoptLocked(signedIn)
+        nextAccountCheck = now.addingTimeInterval(Self.refreshInterval)
+        guard now >= nextAttempt else {
+            // Only here to look at the account, and it is the same one.
+            refreshing = false
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        if changed {
+            log("[Agents] Claude account changed; the last usage reading was not this one's")
+        }
+
         let outcome = source()
-        let now = Date()
+        let finished = clock()
 
         lock.lock()
         refreshing = false
         switch outcome {
         case .windows(let windows):
             cachedWindows = windows
-            fetchedAt = now
-            nextAttempt = now.addingTimeInterval(Self.refreshInterval)
+            fetchedAt = finished
+            nextAttempt = finished.addingTimeInterval(Self.refreshInterval)
         case .unavailable:
-            nextAttempt = now.addingTimeInterval(Self.retryInterval)
+            nextAttempt = finished.addingTimeInterval(Self.retryInterval)
         }
         let stored = Stored(
-            fetchedAt: fetchedAt, nextAttempt: nextAttempt,
+            fetchedAt: fetchedAt, nextAttempt: nextAttempt, account: lastAccount,
             windows: cachedWindows.map {
                 Stored.Window(
                     label: $0.label, usedPercent: $0.usedPercent,
@@ -145,6 +187,47 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
             note(nil, detail: summary.isEmpty ? "no windows reported" : summary)
         case .unavailable(let reason):
             note(reason)
+        }
+    }
+
+    /// Makes `signedIn` the account everything held is for. If that is a
+    /// change, what was held was someone else's: the reading is dropped, and
+    /// so is the wait — it was that account's refusal, or that account's
+    /// five minutes. Returns whether a reading was dropped. Caller holds
+    /// `lock`.
+    private func adoptLocked(_ signedIn: String?) -> Bool {
+        guard signedIn != lastAccount else { return false }
+        let hadReading = fetchedAt != nil
+        lastAccount = signedIn
+        cachedWindows = []
+        fetchedAt = nil
+        nextAttempt = .distantPast
+        return hadReading
+    }
+
+    /// A fingerprint of the Claude account Claude Code is signed in to, or
+    /// nil when there is none to be read.
+    ///
+    /// Claude Code keeps who is signed in — account and organisation — in
+    /// `~/.claude.json`, beside the token it keeps in the keychain. The
+    /// access token would not do for this: it is replaced every few hours
+    /// with the account unchanged. What is returned is a digest, so that the
+    /// cache file is not one more place an account identifier lies in the
+    /// clear.
+    static func signedInAccount(home: String = NSHomeDirectory()) -> String? {
+        // The file runs to hundreds of kilobytes and this is called from
+        // whatever thread builds the fetcher.
+        autoreleasepool {
+            let url = URL(fileURLWithPath: home).appendingPathComponent(".claude.json")
+            guard let data = try? Data(contentsOf: url),
+                  let root = (try? JSONSerialization.jsonObject(with: data))
+                      as? [String: Any],
+                  let account = root["oauthAccount"] as? [String: Any],
+                  let uuid = account["accountUuid"] as? String, !uuid.isEmpty
+            else { return nil }
+            let organization = account["organizationUuid"] as? String ?? ""
+            return SHA256.hash(data: Data("\(uuid)/\(organization)".utf8))
+                .prefix(16).map { String(format: "%02x", $0) }.joined()
         }
     }
 
@@ -178,18 +261,30 @@ final class ClaudeUsageFetcher: @unchecked Sendable {
         }
         var fetchedAt: Date?
         var nextAttempt: Date
+        /// `signedInAccount()` when this was written. Absent from files
+        /// written before readings were tied to an account.
+        var account: String?
         var windows: [Window]
     }
 
     private func loadCache() {
+        lastAccount = account()
         guard let cacheURL,
               let data = try? Data(contentsOf: cacheURL),
               let stored = try? JSONDecoder().decode(Stored.self, from: data)
         else { return }
-        let now = Date()
+        let now = clock()
         // A reading from the future is a clock that has been set back since;
         // nothing in the file can be trusted to be in order then.
         if let fetchedAt = stored.fetchedAt, fetchedAt > now.addingTimeInterval(60) {
+            return
+        }
+        // Someone else's reading, and someone else's wait: start clean, as
+        // if there were no file.
+        guard stored.account == lastAccount else {
+            if stored.fetchedAt != nil {
+                log("[Agents] Claude usage from the last run is not known to be this account's; asking again")
+            }
             return
         }
         cachedWindows = stored.windows.map {

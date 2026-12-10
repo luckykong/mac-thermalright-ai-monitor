@@ -352,6 +352,23 @@ struct ClaudeUsageCacheTests {
         var count: Int { lock.lock(); defer { lock.unlock() }; return value }
     }
 
+    /// A value that can be changed under a fetcher's feet: who is signed
+    /// in, or what time it is.
+    private final class Box<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value
+        init(_ value: Value) { stored = value }
+        var value: Value {
+            get { lock.lock(); defer { lock.unlock() }; return stored }
+            set { lock.lock(); stored = newValue; lock.unlock() }
+        }
+    }
+
+    /// The account the tests that are not about accounts run as. Always
+    /// given: left to its default the fetcher would read the real
+    /// `~/.claude.json` of whoever runs the tests.
+    private static let someone = "someone"
+
     private static func cacheURL() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("mactr-usage-\(UUID().uuidString)")
@@ -370,7 +387,7 @@ struct ClaudeUsageCacheTests {
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let asked = Counter()
-        let first = ClaudeUsageFetcher(cacheURL: url) {
+        let first = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
             asked.increment()
             return .windows([Self.window(30)])
         }
@@ -381,7 +398,7 @@ struct ClaudeUsageCacheTests {
         #expect(asked.count == 1)
 
         let askedAgain = Counter()
-        let second = ClaudeUsageFetcher(cacheURL: url) {
+        let second = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
             askedAgain.increment()
             return .unavailable("HTTP 429")
         }
@@ -397,7 +414,7 @@ struct ClaudeUsageCacheTests {
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let asked = Counter()
-        let refused = ClaudeUsageFetcher(cacheURL: url) {
+        let refused = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
             asked.increment()
             return .unavailable("HTTP 429")
         }
@@ -405,7 +422,7 @@ struct ClaudeUsageCacheTests {
         #expect(asked.count == 1)
 
         let askedAgain = Counter()
-        let next = ClaudeUsageFetcher(cacheURL: url) {
+        let next = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
             askedAgain.increment()
             return .windows([Self.window(10)])
         }
@@ -422,7 +439,7 @@ struct ClaudeUsageCacheTests {
         try Self.store(
             at: url, fetchedAgo: 600, nextAttemptIn: -60, used: 42)
         let asked = Counter()
-        let fetcher = ClaudeUsageFetcher(cacheURL: url) {
+        let fetcher = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
             asked.increment()
             return .unavailable("HTTP 429")
         }
@@ -439,13 +456,13 @@ struct ClaudeUsageCacheTests {
 
         try Self.store(
             at: url, fetchedAgo: 7 * 3600, nextAttemptIn: -60, used: 42)
-        let offline = ClaudeUsageFetcher(cacheURL: url) { .unavailable("offline") }
+        let offline = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) { .unavailable("offline") }
         #expect(offline.windows(waitingForRefresh: true).isEmpty)
 
         // And a fresh answer replaces it.
         try Self.store(
             at: url, fetchedAgo: 7 * 3600, nextAttemptIn: -60, used: 42)
-        let online = ClaudeUsageFetcher(cacheURL: url) { .windows([Self.window(55)]) }
+        let online = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) { .windows([Self.window(55)]) }
         #expect(online.windows(waitingForRefresh: true).map(\.usedPercent) == [55])
     }
 
@@ -457,7 +474,7 @@ struct ClaudeUsageCacheTests {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("not json".utf8).write(to: url)
 
-        let fetcher = ClaudeUsageFetcher(cacheURL: url) { .windows([Self.window(12)]) }
+        let fetcher = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) { .windows([Self.window(12)]) }
         #expect(fetcher.windows(waitingForRefresh: true).map(\.usedPercent) == [12])
     }
 
@@ -472,7 +489,7 @@ struct ClaudeUsageCacheTests {
             at: url, fetchedAgo: 60, nextAttemptIn: 365 * 86400, used: 42)
 
         let asked = Counter()
-        let fetcher = ClaudeUsageFetcher(cacheURL: url) {
+        let fetcher = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
             asked.increment()
             return .windows([Self.window(50)])
         }
@@ -481,16 +498,176 @@ struct ClaudeUsageCacheTests {
         #expect(asked.count == 0)
     }
 
+    // MARK: Whose reading it is
+
+    /// Sign out of one Claude account and in to another, restart inside the
+    /// five minutes, and the card showed the first account's quota — for up
+    /// to six hours if the second account's requests then failed.
+    @Test("Another account's reading is not shown after a relaunch, nor its wait honoured")
+    func relaunchAsAnotherAccount() {
+        let url = Self.cacheURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let first = ClaudeUsageFetcher(cacheURL: url, account: { "alice" }) {
+            .windows([Self.window(30)])
+        }
+        #expect(first.windows(waitingForRefresh: true).map(\.usedPercent) == [30])
+
+        // Bob's first request fails. He is asked for at once all the same —
+        // the five minutes were Alice's — and sees nothing of hers.
+        let asked = Counter()
+        let second = ClaudeUsageFetcher(cacheURL: url, account: { "bob" }) {
+            asked.increment()
+            return .unavailable("HTTP 401")
+        }
+        #expect(second.windows(waitingForRefresh: true).isEmpty)
+        #expect(asked.count == 1)
+
+        // Nor does Alice get her reading back from a file Bob has written.
+        let third = ClaudeUsageFetcher(cacheURL: url, account: { "alice" }) {
+            .windows([Self.window(31)])
+        }
+        #expect(third.windows(waitingForRefresh: true).map(\.usedPercent) == [31])
+    }
+
+    @Test("A reading saved before readings had an owner is not taken on trust")
+    func unownedReadingIsNotShown() throws {
+        let url = Self.cacheURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try Self.store(at: url, fetchedAgo: 60, nextAttemptIn: 240, used: 42, account: nil)
+
+        let asked = Counter()
+        let fetcher = ClaudeUsageFetcher(cacheURL: url, account: { Self.someone }) {
+            asked.increment()
+            return .unavailable("offline")
+        }
+        #expect(fetcher.windows(waitingForRefresh: true).isEmpty)
+        #expect(asked.count == 1)
+
+        // With nobody known to be signed in — before and now — there is no
+        // one to tell apart, and the file is used as it always was.
+        try Self.store(at: url, fetchedAgo: 60, nextAttemptIn: 240, used: 42, account: nil)
+        let anonymous = ClaudeUsageFetcher(cacheURL: url, account: { nil }) {
+            .unavailable("offline")
+        }
+        #expect(anonymous.windows(waitingForRefresh: true).map(\.usedPercent) == [42])
+    }
+
+    @Test("Changing account while running drops the reading at the next look, five minutes on at most")
+    func accountChangesWhileRunning() {
+        let url = Self.cacheURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let who = Box<String?>("alice")
+        let now = Box(Date())
+        let answer = Box(ClaudeUsageFetcher.Outcome.windows([Self.window(30)]))
+        let asked = Counter()
+        let fetcher = ClaudeUsageFetcher(
+            cacheURL: url, clock: { now.value }, account: { who.value }
+        ) {
+            asked.increment()
+            return answer.value
+        }
+        #expect(fetcher.windows(waitingForRefresh: true).map(\.usedPercent) == [30])
+
+        // Bob signs in and his requests are refused.
+        who.value = "bob"
+        answer.value = .unavailable("HTTP 403")
+        // Nobody has looked yet.
+        now.value += 60
+        #expect(fetcher.windows(waitingForRefresh: true).map(\.usedPercent) == [30])
+        #expect(asked.count == 1)
+        now.value += 241
+        #expect(fetcher.windows(waitingForRefresh: true).isEmpty)
+        #expect(asked.count == 2)
+
+        // Bob is now waiting out his own refusal: fifteen minutes. Alice
+        // comes back after six of them, is noticed, and is asked for at once.
+        who.value = "alice"
+        answer.value = .windows([Self.window(33)])
+        now.value += 6 * 60
+        #expect(fetcher.windows(waitingForRefresh: true).map(\.usedPercent) == [33])
+        #expect(asked.count == 3)
+
+        // Signing out leaves nobody for the reading to belong to.
+        who.value = nil
+        answer.value = .unavailable("no Claude Code credentials in the keychain")
+        now.value += 301
+        #expect(fetcher.windows(waitingForRefresh: true).isEmpty)
+    }
+
+    @Test("While the account stays the same, a look at it asks nothing of the endpoint")
+    func lookingAtTheAccountIsNotAsking() {
+        let url = Self.cacheURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let now = Box(Date())
+        let asked = Counter()
+        let fetcher = ClaudeUsageFetcher(
+            cacheURL: url, clock: { now.value }, account: { Self.someone }
+        ) {
+            asked.increment()
+            return .unavailable("HTTP 429")
+        }
+        #expect(fetcher.windows(waitingForRefresh: true).isEmpty)
+        #expect(asked.count == 1)
+        // Six and twelve minutes into a fifteen-minute wait: two looks at
+        // who is signed in, no request.
+        now.value += 6 * 60
+        _ = fetcher.windows(waitingForRefresh: true)
+        now.value += 6 * 60
+        _ = fetcher.windows(waitingForRefresh: true)
+        #expect(asked.count == 1)
+        now.value += 4 * 60
+        _ = fetcher.windows(waitingForRefresh: true)
+        #expect(asked.count == 2)
+    }
+
+    @Test("The signed-in account is read from Claude Code's own record, as a digest")
+    func signedInAccount() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mactr-home-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent(".claude.json")
+        func signedIn(_ json: String) throws -> String? {
+            try Data(json.utf8).write(to: file)
+            return ClaudeUsageFetcher.signedInAccount(home: home.path)
+        }
+
+        // Nobody has ever signed in here.
+        #expect(ClaudeUsageFetcher.signedInAccount(home: home.path) == nil)
+
+        let alice = try #require(try signedIn(
+            #"{"numStartups":7,"oauthAccount":{"accountUuid":"1b9d6bcd-aaaa","organizationUuid":"org-1","emailAddress":"a@example.com"}}"#))
+        // The same account is the same digest, and the digest is not the id.
+        #expect(try signedIn(
+            #"{"oauthAccount":{"organizationUuid":"org-1","accountUuid":"1b9d6bcd-aaaa"},"numStartups":8}"#) == alice)
+        #expect(!alice.contains("1b9d6bcd"))
+        #expect(alice.count == 32)
+        // Another person, or the same person in another organisation, whose
+        // quota is another quota.
+        #expect(try signedIn(
+            #"{"oauthAccount":{"accountUuid":"7c9e6679-bbbb","organizationUuid":"org-1"}}"#) != alice)
+        #expect(try signedIn(
+            #"{"oauthAccount":{"accountUuid":"1b9d6bcd-aaaa","organizationUuid":"org-2"}}"#) != alice)
+        // Signed out, or not a file this can read.
+        #expect(try signedIn(#"{"numStartups":9}"#) == nil)
+        #expect(try signedIn("not json") == nil)
+    }
+
     /// The file as `ClaudeUsageFetcher` writes it: `JSONEncoder`'s default
     /// dates, seconds since 2001.
     private static func store(
-        at url: URL, fetchedAgo: TimeInterval, nextAttemptIn: TimeInterval, used: Double
+        at url: URL, fetchedAgo: TimeInterval, nextAttemptIn: TimeInterval, used: Double,
+        account: String? = someone
     ) throws {
         let now = Date()
         func stamp(_ date: Date) -> Double { date.timeIntervalSinceReferenceDate }
         let json = """
             {"fetchedAt":\(stamp(now.addingTimeInterval(-fetchedAgo))),\
             "nextAttempt":\(stamp(now.addingTimeInterval(nextAttemptIn))),\
+            \(account.map { "\"account\":\"\($0)\"," } ?? "")\
             "windows":[{"label":"7d","usedPercent":\(used),\
             "resetsAt":\(stamp(now.addingTimeInterval(4 * 86400)))}]}
             """

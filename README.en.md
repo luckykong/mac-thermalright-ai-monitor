@@ -488,11 +488,17 @@ MacTR makes that **one** request and shows the 5-hour and 7-day windows side by 
 - At most one request every 5 minutes, backing off to 15 after a failure. It runs on a
   background thread and never blocks metrics collection.
 - The last answer, and the earliest time the endpoint may be asked again, are kept in
-  `~/Library/Caches/com.beret21.MacTR/claude-usage.json` (percentages and reset times
-  only, no token). A relaunch shows that answer first and does not ask again before it
-  is due — every launch used to ask, and a few of them in quick succession drew an
-  HTTP 429 and fifteen minutes with no quota bar. An answer more than six hours old is
-  no longer shown.
+  `~/Library/Caches/com.beret21.MacTR/claude-usage.json` (percentages, reset times and
+  a one-way digest of the signed-in account; no token, and not the account's id
+  itself). A relaunch shows that answer first and does not ask again before it is due
+  — every launch used to ask, and a few of them in quick succession drew an HTTP 429
+  and fifteen minutes with no quota bar. An answer more than six hours old is no
+  longer shown.
+- That answer belongs to the account it was fetched for. Sign in to another account in
+  Claude Code, or sign out, and the previous account's reading is discarded together
+  with its wait: at once on a relaunch, and within five minutes while running. Who is
+  signed in is read from Claude Code's own `~/.claude.json` (the account and
+  organisation under `oauthAccount`), not from the network.
 - The request carries only the token — no transcript content, project names or machine
   details.
 

@@ -57,10 +57,14 @@ All notable changes to MacTR are documented here.
   of the fan's row, and the clock layout. The first two are off by default.
 - Claude's quota is kept on disk between launches, with the time the
   endpoint may next be asked (`~/Library/Caches/com.beret21.MacTR/
-  claude-usage.json`; percentages and reset times, no token). Every launch
-  used to ask again, and a few in quick succession drew an HTTP 429 and a
-  quarter of an hour with no quota on the card. A reading more than six hours
-  old is not shown.
+  claude-usage.json`; percentages, reset times and a digest of the signed-in
+  account, no token). Every launch used to ask again, and a few in quick
+  succession drew an HTTP 429 and a quarter of an hour with no quota on the
+  card. A reading more than six hours old is not shown. A reading belongs to
+  the account it was fetched for: once Claude Code is signed in to another
+  account, or to none, the reading and the wait that went with it are
+  dropped — at launch, or within five minutes while running. The account is
+  read from `oauthAccount` in `~/.claude.json`.
 - `--snapshot --cores N` takes `--scene busy|idle|alarm`, `--seconds`,
   `--processes` and `--no-ambient`.
 
